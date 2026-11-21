@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { fail } from './util.js'
+import { attachmentPrompt } from './attachments.js'
 
 export const PLUGIN = 'dsh-agent-hub'
 // Session format v4 admits only producer-owned source kinds: a bare
@@ -93,7 +94,7 @@ export class HarnessHost {
     if (options.idleOnly && (agent.status === 'running' || this.active.has(task.session_id))) return { status: 'deferred', reason: 'master-busy' }
     if (this.active.has(task.session_id)) throw fail('harness-session-busy')
     const guidance = task.runtime === 'harness' ? '\n\n【执行约定】本任务由当前 Harness 固定会话负责。若用户要求使用 Codex，通过本机配置的 sub agent 调用，等待其明确完成并核查结果后再给出最终答复。若本机没有可用的 Codex sub agent 或调用工具，请明确报告阻塞原因，不要伪称已调用。遵守本机权限和用户审批；最终答复包含结论、验证摘要和本机产物路径，勿附完整对话、思考或原始命令输出。' : ''
-    const prompt = `【Agent Hub task=${task.id}】\n${task.prompt}${guidance}`
+    const prompt = `【Agent Hub task=${task.id}】\n${task.prompt}${guidance}${attachmentPrompt(task)}`
     let resolve, reject
     const done = new Promise((ok, bad) => { resolve = ok; reject = bad })
     const entry = { task, hooks, resolve, reject, turn: null, prompt, answer: '', finalStep: -1, messageId: options.messageId || randomUUID() }

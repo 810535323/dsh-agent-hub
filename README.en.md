@@ -46,7 +46,7 @@ The main Agent uses `agent_hub_devices`, `agent_hub_dispatch`, `agent_hub_task` 
 
 Results remain in a durable queue until the main Session becomes idle. The plugin requests a summary for the exact task and result revision, saves the main AI’s completed answer, then sends one consolidated WeChat report. It never sends the worker answer first. An unavailable main Session or failed summary leaves the report visible for investigation. Delivery retries reuse the saved summary; ambiguous delivery is not blindly retried. The main Agent can still query `agent_hub_pending_reports` for follow-up.
 
-`completed` means the native turn ended; evidence determines whether the user's goal was achieved. Results contain the final answer, status, verification summary, exit codes and device-local artifact references. The protocol does not automatically synchronize full conversations, reasoning or raw command output, and does not upload files. Prompts and final answers can still contain information intentionally supplied by users.
+`completed` means the native turn ended. Evidence determines whether the user's goal was achieved. Results can include the final answer, status, verification summary, exit codes, device-local artifact references, and explicitly requested [task attachments](docs/V2.md#文件传输). Full conversations, reasoning and raw command output stay on the execution device.
 
 ## Documentation and development
 

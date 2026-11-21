@@ -45,7 +45,22 @@ IP 直连支持 HTTPS/WSS，不需要域名；证书 SAN 必须匹配该 IP。�
 
 任务结果到达后，先保存在“待处理任务结果”中。主会话空闲时，插件提交与任务及结果修订号对应的总结请求；只在主机 AI 明确完成后保存总结，并统一推送一次微信，不先发从机原文。总结失败或主会话不可用时保留待处理状态；投递重试复用已保存的总结，发送结果不明时待核查、不自动重发。主 Agent 仍可通过 `agent_hub_pending_reports` 补查结果。
 
-`completed` 表示原生轮次结束，业务目标是否达成仍需核查证据。任务只回传最终答复、状态、验证摘要、退出码和设备上的产物引用；不自动传输完整对话、思考或原始命令输出，不自动上传文件。任务提示与最终答复仍可能包含用户主动提供的信息。
+`completed` 表示原生轮次结束，业务目标是否达成仍需核查证据。任务回传最终答复、状态、验证摘要、退出码、产物引用和显式启用的附件。完整对话、思考或原始命令输出留在执行端。
+
+### 传输附件
+
+把要发送的 `notes.md` 放到主机数据目录下的 `attachment-inbox/`，然后从绑定的主会话调用 `agent_hub_dispatch`：
+
+```json
+{
+  "endpoint_id": "<agent_hub_devices 返回的入口>",
+  "prompt": "阅读 notes.md，把摘要保存为 summary.txt 并回传。",
+  "attachments": ["notes.md"],
+  "return_attachments": true
+}
+```
+
+从机在执行前会收到本地输入文件路径和本任务的输出目录。用任务编号调用 `agent_hub_task`，在 `task.result.attachments` 查看主机文件路径和 SHA-256。单文件最多 10 MiB，单任务双向合计最多 20 MiB。旧从机继续执行文本任务，并返回 `attachment_status: "unsupported-peer"`。[协议、限制和 API](docs/V2.md#文件传输)
 
 ## 文档与开发
 

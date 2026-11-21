@@ -1,17 +1,23 @@
 import { randomUUID } from 'node:crypto'
 import { fail, requireText } from './util.js'
+import { CHUNK_BYTES, CHUNK_TYPE } from './attachments.js'
 
+// Older peers require the integer frame envelope even after feature negotiation.
 export const VERSION = 2
+export const PROTOCOL_VERSION = '0.4.0'
 export const MAX_FRAME = 256 * 1024
+export const MAX_WIRE_FRAME = Math.ceil(CHUNK_BYTES / 3) * 4 + 4096
 export const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'interrupted'])
 export const ACTIVE = new Set(['accepted', 'starting', 'running', 'waiting_approval', 'waiting_input', 'uncertain'])
 export function frame(type, payload = {}, fields = {}) {
   return { version: VERSION, message_id: randomUUID(), type, ...fields, payload }
 }
 export function parseFrame(raw) {
-  if (Buffer.byteLength(raw) > MAX_FRAME) throw fail('frame-too-large')
+  const size = Buffer.byteLength(raw)
+  if (size > MAX_WIRE_FRAME) throw fail('frame-too-large')
   const m = JSON.parse(String(raw))
   if (!m || m.version !== VERSION) throw fail('protocol-version')
+  if (size > MAX_FRAME && m.type !== CHUNK_TYPE) throw fail('frame-too-large')
   requireText(m.message_id, 'message-id', 128)
   requireText(m.type, 'message-type', 80)
   if (!m.payload || typeof m.payload !== 'object' || Array.isArray(m.payload)) throw fail('invalid-payload')

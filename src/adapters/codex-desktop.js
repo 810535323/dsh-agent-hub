@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fail } from '../util.js'
+import { attachmentPrompt } from '../attachments.js'
 import { readRollout, rolloutReply, rolloutState } from './codex-rollout.js'
 
 const bridge = fileURLToPath(new URL('./codex-gui-bridge.ps1', import.meta.url))
@@ -125,7 +126,7 @@ export class CodexDesktop {
     const state = stateOf(log)
     if (state !== 'idle') return failed(state === 'active' ? 'codex-desktop-busy' : 'codex-desktop-state-unknown')
     if (signal.aborted) return { status: 'cancelled' }
-    const message = '【Agent Hub ' + randomUUID() + '】\n' + task.codex_request
+    const message = '【Agent Hub ' + randomUUID() + '】\n' + task.codex_request + attachmentPrompt(task)
     const submission = { id: task.id + ':' + task.attempt_id, thread, offset: log.size, identity: log.identity, message }
     // Persist before the UI call. A crash or timeout after this write can only trigger read-only reconciliation.
     this.store.put(bucket, submission)

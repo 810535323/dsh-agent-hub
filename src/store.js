@@ -22,7 +22,7 @@ export class Store {
   received(message, value) { this.db.prepare('INSERT INTO receipts VALUES(?,?) ON CONFLICT(id) DO NOTHING').run(message.message_id, JSON.stringify(value)) }
   enqueue(message) { this.db.prepare('INSERT INTO outbox VALUES(?,?) ON CONFLICT(id) DO NOTHING').run(message.message_id, JSON.stringify(message)); return message }
   pending() { return this.db.prepare('SELECT value FROM outbox ORDER BY rowid').all().map((x) => JSON.parse(x.value)) }
-  acknowledge(ack) {
+  acknowledge(ack, onPersist) {
     const r = this.db.prepare('SELECT value FROM outbox WHERE id=?').get(ack.payload?.ack_id)
     if (!r || ack.type !== 'ack' || ack.payload?.persisted !== true) return false
     const m = JSON.parse(r.value)
@@ -30,6 +30,7 @@ export class Store {
     this.transaction(() => {
       this.received({ message_id: 'ack:' + m.message_id }, { ...ack, acknowledged_at: new Date().toISOString() })
       this.db.prepare('DELETE FROM outbox WHERE id=?').run(m.message_id)
+      onPersist?.(m)
     })
     return true
   }

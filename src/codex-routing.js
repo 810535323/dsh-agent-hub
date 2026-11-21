@@ -92,7 +92,7 @@ export class CodexRouting {
       }
       call.mode = 'search'; call.query = query; call.continue_after_search = mode === 'continue'
     }
-    return this.hub.dispatchTask(masterId, { endpoint_id: input.endpoint_id, prompt: codexPrompt(input.prompt, call) }, {
+    return this.hub.dispatchTask(masterId, { ...input, prompt: codexPrompt(input.prompt, call) }, {
       metadata: { codex_call: call, request_prompt: input.prompt },
     })
   }
@@ -142,6 +142,7 @@ export class CodexRouting {
       try {
         this.hub.dispatchTask(task.master_id, { endpoint_id: task.endpoint_id, prompt: codexPrompt(task.request_prompt, resume) }, {
           metadata: { codex_call: resume, request_prompt: task.request_prompt },
+          inheritAttachments: task,
           onPersist: child => {
             this.resolve(task, 'continued', { task_id: child.id, session_id: candidate.session_id })
             const mail = this.hub.store.get('mailbox', task.id)
@@ -149,6 +150,7 @@ export class CodexRouting {
           },
         })
       } catch (error) {
+        if (/^attachment-[a-z0-9-]+$/.test(error.code || '')) { this.resolve(task, 'attachment_failed', { error: error.code }); continue }
         if (!['offline', 'unknown-endpoint'].includes(error.code)) throw error
         this.resolve(task, 'device_unavailable')
       }

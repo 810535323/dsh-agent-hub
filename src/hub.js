@@ -2,14 +2,19 @@ import http from 'node:http'
 import https from 'node:https'
 import { readFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
+import { dirname, join, resolve } from 'node:path'
 import { WebSocketServer, WebSocket } from 'ws'
 import { Store } from './store.js'
-import { frame, parseFrame, MAX_FRAME, matchesTask, taskFields, TERMINAL, resultOnly } from './protocol.js'
+import { frame, parseFrame, VERSION, PROTOCOL_VERSION, MAX_FRAME, MAX_WIRE_FRAME, matchesTask, taskFields, TERMINAL, resultOnly } from './protocol.js'
 import { secret, digest, sameSecret, fail, now, requireText } from './util.js'
 import { isLoopback } from './transport.js'
 import { serveRelease } from './releases.js'
 import { ensureTaskNotice } from './reports.js'
 import { CodexRouting } from './codex-routing.js'
+import {
+  ATTACHMENTS, ATTACHMENT_DATA, CHUNK_TYPE, AttachmentReceiver, attachmentCapabilities, peerCapabilities,
+  attachmentBytes, attachmentError, peerAttachmentError, publishBundle, readAttachmentSources, readPublishedBundle, sendAttachmentMessage,
+} from './attachments.js'
 
 async function body(req) {
   const chunks = []; let bytes = 0
@@ -19,23 +24,28 @@ async function body(req) {
 const reply = (res, status, value) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(value)) }
 
 export class Hub {
-  constructor({ dbPath, adminToken, host = '127.0.0.1', port = 9444, tls, releaseDir, allowInsecure = false, onMailbox = () => {} }) {
+  constructor({ dbPath, adminToken, host = '127.0.0.1', port = 9444, tls, releaseDir, allowInsecure = false, onMailbox = () => {},
+    attachmentDir = join(dirname(dbPath), 'attachments'), attachmentSourceDir = join(dirname(dbPath), 'attachment-inbox'),
+    allowAttachmentData = process.env.AGENT_HUB_ATTACHMENT_DATA === '1' }) {
     // Read and validate certificate files before opening the task database.
     const listener = (req, res) => this.handleHttp(req, res).catch((e) => {
       if (res.headersSent || res.destroyed) { res.destroy(); return }
-      reply(res, e.code === 'offline' ? 409 : 400, { ok: false, error: e.code || 'request-failed' })
+      const status = e.code === 'offline' ? 409 : ['attachment-file-too-large', 'attachment-task-too-large'].includes(e.code) ? 413 : 400
+      reply(res, status, { ok: false, error: e.code || 'request-failed' })
     })
     this.server = tls
       ? https.createServer({ cert: readFileSync(tls.certFile), key: readFileSync(tls.keyFile), minVersion: 'TLSv1.2' }, listener)
       : http.createServer(listener)
     this.store = new Store(dbPath); this.adminToken = adminToken; this.host = host; this.port = port
     this.releaseDir = releaseDir
+    this.attachmentDir = resolve(attachmentDir); this.attachmentSourceDir = resolve(attachmentSourceDir)
+    this.capabilities = attachmentCapabilities(allowAttachmentData)
     this.allowInsecure = allowInsecure; this.onMailbox = onMailbox; this.connections = new Map()
     this.codex = new CodexRouting(this)
     for (const task of this.store.all('tasks').filter((t) => !TERMINAL.has(t.status))) {
       this.store.put('tasks', { ...task, status: 'uncertain', connection_lost: true, reason: 'hub-restarted-awaiting-worker' })
     }
-    this.wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME })
+    this.wss = new WebSocketServer({ noServer: true, maxPayload: MAX_WIRE_FRAME })
     this.server.on('upgrade', (req, socket, head) => this.upgrade(req, socket, head))
   }
   async listen() {
@@ -98,27 +108,48 @@ export class Hub {
   }
   isOnline(id) { const c = this.connections.get(id); return !!c && c.ready && c.ws.readyState === WebSocket.OPEN && Date.now() - c.lastSeen < 45000 }
   dispatch(masterId, input) { return this.codex.dispatch(masterId, input) }
-  dispatchTask(masterId, { endpoint_id, prompt }, { metadata = {}, onPersist } = {}) {
+  dispatchTask(masterId, { endpoint_id, prompt, attachments = [], return_attachments = false }, { metadata = {}, onPersist, inheritAttachments } = {}) {
     requireText(prompt, 'prompt', 65536)
     const endpoint = this.store.get('endpoints', endpoint_id)
     const device = endpoint && this.store.get('devices', endpoint.device_id)
     if (!device || device.revoked_at || device.master_id !== masterId) throw fail('unknown-endpoint')
     if (endpoint.runtime !== 'harness') throw fail('harness-only-use-local-subagent')
     if (!this.isOnline(device.id) || !endpoint.ready) throw fail('offline')
+    if (!Array.isArray(attachments) || typeof return_attachments !== 'boolean') throw fail('attachment-manifest')
+    const connection = this.connections.get(device.id)
+    const supported = connection.capabilities?.includes(ATTACHMENTS)
+    const allowData = connection.capabilities?.includes(ATTACHMENT_DATA) && this.capabilities.includes(ATTACHMENT_DATA)
+    const requested = attachments.length || return_attachments || inheritAttachments?.input_attachments?.length || inheritAttachments?.return_attachments
     const task = {
       id: 'task_' + randomUUID(), attempt_id: randomUUID(), master_id: masterId, device_id: device.id,
       endpoint_id, runtime: endpoint.runtime, session_id: endpoint.session_id, binding_version: endpoint.binding_version,
       prompt, status: 'dispatched', created_at: now(), business_outcome: 'unassessed', ...metadata,
+    }
+    if ((requested && !supported) || inheritAttachments?.attachment_status === 'unsupported-peer') task.attachment_status = 'unsupported-peer'
+    if (requested && supported) {
+      const options = { allowData }
+      const bundle = inheritAttachments?.input_attachments?.length
+        ? readPublishedBundle(this.attachmentDir, inheritAttachments.id, 'inputs', inheritAttachments.input_attachments, options)
+        : readAttachmentSources(this.attachmentSourceDir, attachments, options)
+      if (bundle.manifest.length) {
+        publishBundle(this.attachmentDir, task.id, 'inputs', bundle, options)
+        task.input_attachments = bundle.manifest
+      }
+      if (return_attachments || inheritAttachments?.return_attachments) task.return_attachments = true
     }
     this.store.transaction(() => {
       this.store.put('tasks', task)
       const codex = ['search', 'resume'].includes(task.codex_call?.mode)
         ? { codex_call: task.codex_call, ...(task.codex_call.mode === 'resume' ? { codex_request: task.request_prompt } : {}) }
         : {}
-      this.store.enqueue(frame('task.dispatch', { runtime: task.runtime, session_id: task.session_id, prompt, ...codex }, taskFields(task)))
+      this.store.enqueue(frame('task.dispatch', {
+        runtime: task.runtime, session_id: task.session_id, prompt, ...codex,
+        ...(task.input_attachments && !task.codex_call?.continue_after_search ? { attachments: task.input_attachments } : {}),
+        ...(task.return_attachments && task.codex_call?.mode !== 'search' ? { return_attachments: true } : {}),
+      }, taskFields(task)))
       onPersist?.(task)
     })
-    this.flush(this.connections.get(device.id))
+    this.flush(connection)
     return this.publicTask(task)
   }
   publicTask(task) { const { prompt, request_prompt, ...safe } = task; return safe }
@@ -160,7 +191,7 @@ export class Hub {
     if (!device || device.revoked_at || !sameSecret(digest(token), device.token_hash)) return reject()
     this.wss.handleUpgrade(req, socket, head, (ws) => {
       this.connections.get(device.id)?.ws.close(4001, 'replaced')
-      const c = { ws, device, ready: false, lastSeen: Date.now() }
+      const c = { ws, device, ready: false, lastSeen: Date.now(), attachments: new AttachmentReceiver() }
       this.connections.set(device.id, c)
       ws.on('pong', () => { c.lastSeen = Date.now() })
       ws.on('error', () => {})
@@ -182,7 +213,10 @@ export class Hub {
     c.lastSeen = Date.now()
     if (m.type === 'hello') {
       if (!Array.isArray(m.payload.endpoints) || m.payload.endpoints.length > 2) throw fail('invalid-endpoints')
+      c.capabilities = peerCapabilities(m.payload, PROTOCOL_VERSION)
       this.store.transaction(() => {
+        const device = this.store.get('devices', c.device.id)
+        this.store.put('devices', { ...device, capabilities: c.capabilities, protocol_version: m.payload.protocol_version === PROTOCOL_VERSION ? PROTOCOL_VERSION : null })
         for (const old of this.store.all('endpoints').filter((e) => e.device_id === c.device.id)) this.store.put('endpoints', { ...old, ready: false })
         for (const e of m.payload.endpoints) {
           if (!['codex', 'harness'].includes(e.runtime) || !Number.isSafeInteger(e.binding_version) || e.binding_version < 1) throw fail('invalid-endpoint')
@@ -193,7 +227,7 @@ export class Hub {
           this.store.put('endpoints', { id, device_id: c.device.id, runtime: e.runtime, session_id: e.session_id || null, binding_version: e.binding_version, ready: e.runtime === 'harness' && e.ready === true, context_reset: e.context_reset === true, unavailable_reason: e.runtime !== 'harness' ? 'harness-only-use-local-subagent' : typeof e.unavailable_reason === 'string' && /^[a-zA-Z0-9_/-]{1,100}$/.test(e.unavailable_reason) ? e.unavailable_reason : null })
         }
       })
-      c.ready = true; c.ws.send(JSON.stringify(frame('hello.ready')))
+      c.ready = true; c.ws.send(JSON.stringify(frame('hello.ready', { protocol_version: PROTOCOL_VERSION, capabilities: this.capabilities })))
       // A task dispatch never waits in the Hub for an offline device to reconnect.
       for (const pending of this.store.pending().filter((p) => p.type === 'task.dispatch')) {
         const t = this.store.get('tasks', pending.task_id)
@@ -211,12 +245,26 @@ export class Hub {
     }
     const task = this.store.get('tasks', m.task_id)
     if (!matchesTask(task, m) || task.device_id !== c.device.id) throw fail('task-mismatch')
-    if (m.type === 'ack') {
-      const pending = this.store.pending().find((x) => x.message_id === m.payload.ack_id)
-      if (this.store.acknowledge(m) && pending?.type === 'task.decision') {
-        const i = this.store.get('interactions', pending.payload.interaction_id)
-        if (i) this.store.put('interactions', { ...i, resolved: true, decision_pending: false })
+    if (m.type === CHUNK_TYPE) {
+      if (task.return_attachments && task.codex_call?.mode !== 'search' && !TERMINAL.has(task.status) && c.capabilities.includes(ATTACHMENTS)) {
+        c.attachments.push(m, attachmentBytes(task.input_attachments))
       }
+      return
+    }
+    if (m.type === 'ack') {
+      const acknowledged = this.store.acknowledge(m, pending => {
+        if (pending.type === 'task.decision') {
+          const interaction = this.store.get('interactions', pending.payload.interaction_id)
+          if (interaction) this.store.put('interactions', { ...interaction, resolved: true, decision_pending: false })
+        }
+        if (pending.type === 'task.dispatch' && !TERMINAL.has(task.status) &&
+            c.capabilities?.includes(ATTACHMENTS) && (pending.payload.attachments || pending.payload.return_attachments) && m.payload.attachment_error !== undefined) {
+          const result = resultOnly({ status: 'failed', reason: peerAttachmentError(m.payload.attachment_error) })
+          result.attachment_error = result.reason
+          this.persistResult(task, result, m.message_id)
+        }
+      })
+      if (acknowledged && m.payload.attachment_error) this.notify()
       return
     }
     const previous = this.store.receipt(m.message_id)
@@ -235,11 +283,8 @@ export class Hub {
         if (!TERMINAL.has(task.status)) {
           const result = this.codex.normalizeResult(task, resultOnly(m.payload))
           result.artifacts = result.artifacts.map((a) => ({ ...a, device_id: task.device_id }))
-          const finished = { ...task, status: result.status, result, result_message_id: m.message_id, finished_at: now(), connection_lost: false }
-          this.store.put('tasks', finished)
-          this.store.put('mailbox', { id: task.id, task_id: task.id, master_id: task.master_id, state: 'pending', revision: m.message_id, created_at: now() })
-          ensureTaskNotice(this.store, finished)
-          for (const i of this.store.all('interactions').filter((i) => i.task_id === task.id && !i.resolved)) this.store.put('interactions', { ...i, resolved: true })
+          this.receiveResultAttachments(c, task, m, result, ack)
+          this.persistResult(task, result, m.message_id)
         }
       } else if (m.type === 'task.interaction') {
         if (!TERMINAL.has(task.status)) {
@@ -270,18 +315,41 @@ export class Hub {
     })
     c.ws.send(JSON.stringify(ack)); this.notify()
   }
+  persistResult(task, result, messageId) {
+    const finished = { ...task, status: result.status, result, result_message_id: messageId, finished_at: now(), connection_lost: false }
+    this.store.put('tasks', finished)
+    this.store.put('mailbox', { id: task.id, task_id: task.id, master_id: task.master_id, state: 'pending', revision: messageId, created_at: now() })
+    ensureTaskNotice(this.store, finished)
+    for (const i of this.store.all('interactions').filter((i) => i.task_id === task.id && !i.resolved)) this.store.put('interactions', { ...i, resolved: true })
+  }
+  receiveResultAttachments(c, task, message, result, ack) {
+    if (message.payload.attachments === undefined && message.payload.attachment_error === undefined) { c.attachments?.reset(); return }
+    try {
+      if (!c.capabilities?.includes(ATTACHMENTS)) throw fail('attachment-not-negotiated')
+      const remoteError = message.payload.attachment_error
+      if (remoteError !== undefined) throw fail(peerAttachmentError(remoteError))
+      if (!task.return_attachments || task.codex_call?.mode === 'search') throw fail('attachment-not-requested')
+      const options = { used: attachmentBytes(task.input_attachments), allowData: this.capabilities.includes(ATTACHMENT_DATA) && c.capabilities.includes(ATTACHMENT_DATA) }
+      const bundle = c.attachments.take(message, options)
+      result.attachments = publishBundle(this.attachmentDir, task.id, 'results', bundle, options)
+    } catch (error) {
+      c.attachments?.reset()
+      result.attachment_error = ack.payload.attachment_error = attachmentError(error)
+    }
+  }
   flush(c) {
     if (!c || !c.ready || c.ws.readyState !== WebSocket.OPEN) return
     for (const m of this.store.pending()) {
       const task = this.store.get('tasks', m.task_id)
       if (task?.device_id !== c.device.id) continue
       if (m.type === 'task.dispatch' && (task.runtime !== 'harness' || task.connection_lost || task.status !== 'dispatched')) continue
-      c.ws.send(JSON.stringify(m))
+      if (c.ws.bufferedAmount > MAX_WIRE_FRAME) break
+      sendAttachmentMessage(value => c.ws.send(JSON.stringify(value)), m, this.attachmentDir, 'inputs', this.capabilities.filter(capability => c.capabilities?.includes(capability)))
     }
   }
   async handleHttp(req, res) {
     const u = new URL(req.url, 'http://localhost')
-    if (req.method === 'GET' && u.pathname === '/health') return reply(res, 200, { ok: true, protocol: 2, version: 'latest', runtime: 'harness' })
+    if (req.method === 'GET' && u.pathname === '/health') return reply(res, 200, { ok: true, protocol: VERSION, protocol_version: PROTOCOL_VERSION, version: 'latest', runtime: 'harness' })
     if (this.releaseDir && await serveRelease(req, res, this.releaseDir)) return
     if (!this.allowInsecure && !req.socket.encrypted && !isLoopback(req.socket.remoteAddress)) return reply(res, 403, { ok: false, error: 'https-required' })
     if (req.method === 'POST' && u.pathname === '/v2/enroll') return reply(res, 200, { ok: true, ...this.enroll(await body(req)) })
@@ -299,6 +367,18 @@ export class Hub {
     if (req.method === 'POST' && u.pathname === '/v2/master') return reply(res, 200, { ok: true, master: this.bindMaster(b) })
     if (req.method === 'POST' && u.pathname === '/v2/pair') return reply(res, 200, { ok: true, ...this.createPair(b.master_id) })
     if (req.method === 'GET' && u.pathname === '/v2/devices') return reply(res, 200, { ok: true, devices: this.listDevices(u.searchParams.get('master_id')) })
+    if (req.method === 'POST' && u.pathname === '/v2/task/dispatch') return reply(res, 200, { ok: true, task: this.dispatch(b.master_id, b) })
+    if (req.method === 'GET' && u.pathname === '/v2/task/attachment') {
+      const task = this.task(u.searchParams.get('master_id'), u.searchParams.get('task_id'))
+      const file = task.result?.attachments?.find(entry => entry.name === u.searchParams.get('name'))
+      if (!file) return reply(res, 404, { ok: false, error: 'attachment-file-missing' })
+      const { bytes } = readPublishedBundle(this.attachmentDir, task.id, 'results', [file], { allowData: true })
+      res.writeHead(200, {
+        'Content-Type': file.mime, 'Content-Length': bytes.length, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store',
+        'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(file.name),
+      })
+      res.end(bytes); return
+    }
     return reply(res, 404, { ok: false, error: 'not-found' })
   }
   async close() {

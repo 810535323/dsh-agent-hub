@@ -3,12 +3,16 @@ import { randomUUID } from 'node:crypto'
 import { WebSocket, WebSocketServer } from 'ws'
 import { Store } from './store.js'
 import { Rpc } from './rpc.js'
-import { frame, parseFrame, MAX_FRAME, TERMINAL, matchesTask, taskFields, resultOnly } from './protocol.js'
+import { frame, parseFrame, PROTOCOL_VERSION, MAX_FRAME, MAX_WIRE_FRAME, TERMINAL, matchesTask, taskFields, resultOnly } from './protocol.js'
 import { sameSecret, now, fail, safeError, sleep, writeConfig } from './util.js'
 import { join } from 'node:path'
 import { clientTLS } from './transport.js'
 import { requestUnpair, finishUnpair } from './unpair.js'
 import { CodexDesktop } from './adapters/codex-desktop.js'
+import {
+  ATTACHMENTS, ATTACHMENT_DATA, CHUNK_TYPE, AttachmentReceiver, attachmentCapabilities, peerCapabilities,
+  attachmentBytes, attachmentError, peerAttachmentError, collectOutput, publishBundle, sendAttachmentMessage, taskAttachmentDirectory,
+} from './attachments.js'
 
 export class Worker {
   constructor({ dbPath, config, adapters, localPort = 9451, home, onUnpaired, codexDesktop }) {
@@ -16,6 +20,10 @@ export class Worker {
     this.home = home; this.onUnpaired = onUnpaired
     this.clientTLS = clientTLS(config)
     this.store = new Store(dbPath); this.config = config; this.adapters = adapters; this.localPort = localPort
+    this.attachmentDir = config.cwd && join(config.cwd, '.agent-hub-attachments')
+    this.capabilities = attachmentCapabilities(config.allow_attachment_data ?? process.env.AGENT_HUB_ATTACHMENT_DATA === '1')
+    this.peerCapabilities = []
+    this.attachmentReceiver = new AttachmentReceiver()
     this.codexDesktop = new CodexDesktop(this.store, codexDesktop)
     this.running = new Set(); this.refreshing = false; this.stopped = false; this.instance = randomUUID()
     this.executions = new Set(); this.controlsApplying = new Set()
@@ -93,7 +101,7 @@ export class Worker {
     if (this.stopped || this.unpaired || this.revoked) return
     const url = new URL('/v2/worker', this.config.hub); url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
     url.searchParams.set('device_id', this.config.device_id)
-    this.ws = new WebSocket(url, { ...this.clientTLS, headers: { Authorization: 'Bearer ' + this.config.token }, maxPayload: MAX_FRAME, handshakeTimeout: 10000 })
+    this.ws = new WebSocket(url, { ...this.clientTLS, headers: { Authorization: 'Bearer ' + this.config.token }, maxPayload: MAX_WIRE_FRAME, handshakeTimeout: 10000 })
     this.ready = false
     this.ws.on('open', () => { this.connected_at = now(); this.connection_error = null; this.announce(true) })
     this.ws.on('error', (e) => { this.connection_error = safeError(e) })
@@ -103,6 +111,8 @@ export class Worker {
     })
     this.ws.on('close', (code) => {
       this.ready = false
+      this.peerCapabilities = []
+      this.attachmentReceiver.reset()
       for (const c of this.checks.values()) { clearTimeout(c.timer); c.reject(fail('offline')) }; this.checks.clear()
       if (this.stopped) return
       if (code === 4003) {
@@ -118,7 +128,10 @@ export class Worker {
   announce(force = false) {
     if (this.ws?.readyState !== WebSocket.OPEN) return
     const endpoints = this.endpoints(); const signature = JSON.stringify(endpoints)
-    if (force || signature !== this.lastAnnouncement) { this.lastAnnouncement = signature; this.ws.send(JSON.stringify(frame('hello', { instance_id: this.instance, endpoints }))) }
+    if (force || signature !== this.lastAnnouncement) {
+      this.lastAnnouncement = signature
+      this.send(frame('hello', { instance_id: this.instance, endpoints, protocol_version: PROTOCOL_VERSION, capabilities: this.capabilities }))
+    }
   }
   receive(m) {
     this.last_contact_at = now()
@@ -128,11 +141,17 @@ export class Worker {
       return
     }
     if (m.type === 'hello.ready') {
+      this.peerCapabilities = peerCapabilities(m.payload, PROTOCOL_VERSION)
       this.ready = true
       for (const t of this.store.all('tasks').filter((t) => ['accepted', 'starting', 'running', 'uncertain'].includes(t.status))) this.emitState(t)
       this.flush(); this.schedule(); return
     }
     if (m.type === 'ack') { this.store.acknowledge(m); return }
+    if (m.type === CHUNK_TYPE) {
+      if (this.ready && this.peerCapabilities.includes(ATTACHMENTS) &&
+          typeof m.payload.transfer_id === 'string' && !this.store.receipt(m.payload.transfer_id)) this.attachmentReceiver.push(m)
+      return
+    }
     if (!['task.dispatch', 'task.cancel', 'task.decision'].includes(m.type)) throw fail('unknown-message')
     const oldReceipt = this.store.receipt(m.message_id)
     if (oldReceipt) { if (oldReceipt.task_id !== m.task_id || oldReceipt.attempt_id !== m.attempt_id) throw fail('receipt-mismatch'); this.send(oldReceipt); return }
@@ -147,11 +166,22 @@ export class Worker {
         if (!task) {
           task = { id: m.task_id, attempt_id: m.attempt_id, binding_version: m.binding_version, runtime: m.payload.runtime, session_id: b.session_id, prompt: m.payload.prompt, status: 'accepted', created_at: now(),
             ...(m.payload.codex_call ? { codex_call: m.payload.codex_call, codex_request: m.payload.codex_request } : {}) }
-          this.store.put('tasks', task); this.emitState(task)
+          try { Object.assign(task, this.receiveDispatchAttachments(m)) }
+          catch (error) {
+            this.attachmentReceiver.reset()
+            const code = ack.payload.attachment_error = attachmentError(error)
+            const result = { ...resultOnly({ status: 'failed', reason: code }), attachment_error: code }
+            task = { ...task, status: 'failed', result, rejected_dispatch_id: m.message_id, finished_at: now() }
+            // Reconnect can deliver the rejection even if the dispatch ACK was lost.
+            this.store.enqueue(frame('task.result', result, taskFields(task)))
+          }
+          this.store.put('tasks', task)
+          if (task.status === 'accepted') this.emitState(task)
         }
         this.store.received(m, ack)
       })
-      this.send(ack); this.flush(); this.schedule(); return
+      if (!ack.payload.attachment_error) this.send(ack)
+      this.flush(); this.schedule(); return
     }
     if (!task && m.type === 'task.cancel') {
       task = { id: m.task_id, attempt_id: m.attempt_id, binding_version: m.binding_version, status: 'cancelled', reason: 'never-accepted' }
@@ -168,6 +198,25 @@ export class Worker {
       this.store.received(m, ack)
     })
     this.send(ack); void this.applyControl(m.message_id)
+  }
+  receiveDispatchAttachments(message) {
+    const { attachments, return_attachments, attachment_error } = message.payload
+    if (attachments === undefined) this.attachmentReceiver.reset()
+    if (attachments === undefined && return_attachments === undefined && attachment_error === undefined) return {}
+    if (!this.attachmentDir || !this.peerCapabilities.includes(ATTACHMENTS)) throw fail('attachment-not-negotiated')
+    if (attachment_error !== undefined) throw fail(peerAttachmentError(attachment_error))
+    if (return_attachments !== undefined && return_attachments !== true) throw fail('attachment-manifest')
+    const options = { allowData: this.capabilities.includes(ATTACHMENT_DATA) && this.peerCapabilities.includes(ATTACHMENT_DATA) }
+    const data = {}
+    if (attachments !== undefined) {
+      const bundle = this.attachmentReceiver.take(message, options)
+      data.input_attachments = publishBundle(this.attachmentDir, message.task_id, 'inputs', bundle, options)
+    }
+    if (return_attachments) {
+      data.output_dir = taskAttachmentDirectory(this.attachmentDir, message.task_id, 'outputs', true)
+      data.allow_attachment_data = options.allowData
+    }
+    return data
   }
   async applyControl(id) {
     if (this.stopped || this.controlsApplying.has(id)) return
@@ -225,6 +274,19 @@ export class Worker {
   finish(id, value) {
     const task = this.store.get('tasks', id); if (!task || TERMINAL.has(task.status)) return
     const result = resultOnly(value)
+    if (task.output_dir) {
+      try {
+        const options = {
+          used: attachmentBytes(task.input_attachments),
+          allowData: task.allow_attachment_data === true,
+        }
+        const bundle = collectOutput(this.attachmentDir, task.id, options)
+        if (bundle.manifest.length) {
+          publishBundle(this.attachmentDir, task.id, 'results', bundle, options)
+          result.attachments = bundle.manifest
+        }
+      } catch (error) { result.attachment_error = attachmentError(error) }
+    }
     this.store.transaction(() => {
       this.store.put('tasks', { ...task, status: result.status, result, finished_at: now() })
       this.store.enqueue(frame('task.result', result, taskFields(task)))
@@ -249,7 +311,18 @@ export class Worker {
     }
   }
   send(m) { if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(m)) }
-  flush() { if (this.ready) for (const m of this.store.pending()) this.send(m) }
+  flush() {
+    if (!this.ready) return
+    for (const m of this.store.pending()) {
+      if (this.ws.bufferedAmount > MAX_WIRE_FRAME) break
+      if (m.type === 'task.result' && m.payload.attachment_error) {
+        const rejected = this.store.get('tasks', m.task_id)?.rejected_dispatch_id
+        const receipt = rejected && this.store.receipt(rejected)
+        if (receipt) this.send(receipt)
+      }
+      sendAttachmentMessage(value => this.send(value), m, this.attachmentDir, 'results', this.capabilities.filter(capability => this.peerCapabilities.includes(capability)))
+    }
+  }
   status() {
     return { device_id: this.config.device_id, hub: this.config.hub, connected: this.ready === true, connected_at: this.connected_at || null, last_contact_at: this.last_contact_at || null, connection_error: this.connection_error || null, endpoints: this.endpoints(), pending_messages: this.store.pending().length, active_tasks: this.store.all('tasks').filter((t) => !TERMINAL.has(t.status)).map(({ id, runtime, status }) => ({ id, runtime, status })) }
   }

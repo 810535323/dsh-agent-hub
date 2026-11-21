@@ -24,7 +24,7 @@ The plugin no longer enqueues a second result reminder. Failed or empty summarie
 
 Workers retain local permission policies. Approval and question requests are correlated to the exact task, request and expiry. Only actual human decisions or observed human replies are forwarded; the main Agent cannot approve on the user's behalf. The Hub does not manage standalone Codex processes, credentials or Threads.
 
-Automatic results include only the task's final answer, execution status, verification summary, exit codes and device-local artifact references. Credentials, reasoning, full conversation histories and raw tool output are not automatically synchronized. Files are not uploaded. Users and local Agents still control what they include in prompts and final answers.
+Results can include the task's final answer, execution status, verification summary, exit codes, device-local artifact references, and explicitly requested [task attachments](V2.md#文件传输). Credentials, reasoning, full conversation histories and raw tool output stay on the execution device. Users and local Agents control what they include in prompts and final answers.
 
 Protocol version fields and legacy routes support outstanding receipts and historical results. Retired Codex endpoints cannot receive new work, but their historical records remain available.
 

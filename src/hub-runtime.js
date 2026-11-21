@@ -5,6 +5,7 @@ import { MasterCoordinator } from './master.js'
 import { fail, secret, writeConfig } from './util.js'
 import { dataHome } from './installation.js'
 import { noticeId } from './reports.js'
+import { MAX_ATTACHMENT_FILES } from './attachments.js'
 
 export async function startHub(ctx, config = {}) {
   if (!ctx.dshIm?.send) throw fail('dsh-im-required-for-hub')
@@ -12,7 +13,11 @@ export async function startHub(ctx, config = {}) {
   const path = join(home, 'config.json')
   const saved = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : { adminToken: secret() }
   if (!existsSync(path)) writeConfig(path, saved)
-  const hub = new Hub({ dbPath: join(home, 'hub.sqlite'), host: config.host || '127.0.0.1', port: config.port ?? 9444, tls: config.tls, releaseDir: config.releaseDir || join(home, 'releases'), allowInsecure: config.allowInsecure === true, adminToken: saved.adminToken })
+  const hub = new Hub({
+    dbPath: join(home, 'hub.sqlite'), host: config.host || '127.0.0.1', port: config.port ?? 9444,
+    tls: config.tls, releaseDir: config.releaseDir || join(home, 'releases'), allowInsecure: config.allowInsecure === true, adminToken: saved.adminToken,
+    attachmentSourceDir: config.attachmentSourceDir, allowAttachmentData: config.allowAttachmentData,
+  })
   const coordinator = new MasterCoordinator(ctx, hub)
   const masterId = (exec) => {
     const id = exec.agent?.session?.id || exec.agent?.id
@@ -39,6 +44,8 @@ export async function startHub(ctx, config = {}) {
   register('agent_hub_tasks_search', '按当前主会话及目标设备搜索相关历史/执行中任务。先确认已有任务是否仍在执行、等待审批/输入或待核查，避免重复派发。不会执行任务或读取从机完整对话。', { query: { type: 'string' }, endpoint_id: { type: 'string' }, task_id: { type: 'string' }, session_id: { type: 'string' }, active_only: { type: 'boolean' }, project_path: { type: 'string' } }, [], async (p, exec) => ({ tasks: hub.codex.searchTasks(masterId(exec), p) }))
   register('agent_hub_dispatch', '向在线 Harness 固定会话派发任务，立即返回编号。Codex 默认 single 独立保存对话；continue 或“继续/正在执行”等语义先查相关任务，再让从机只读检索会话。唯一且空闲的会话自动续写；忙碌时返回 wait/interaction_required/needs_reconciliation，不创建重复任务。多个候选需用户选择后再次指定 session_id 检索。返回检索任务编号不表示已开始续写，查询其 codex_resolution.task_id 跟踪后续任务。不要使用独立 Codex 入口。', {
     endpoint_id: { type: 'string' }, prompt: { type: 'string' },
+    attachments: { type: 'array', maxItems: MAX_ATTACHMENT_FILES, items: { type: 'string' }, description: '用户指定的主机 attachment-inbox 中的文件名。' },
+    return_attachments: { type: 'boolean', description: '仅当用户要求传回文件时开启。' },
     codex: { type: 'object', additionalProperties: false, properties: { mode: { type: 'string', enum: ['auto', 'single', 'new', 'continue', 'search'] }, query: { type: 'string' }, project_path: { type: 'string' }, session_id: { type: 'string' }, task_id: { type: 'string' } } },
   }, ['endpoint_id', 'prompt'], async (p, exec) => hub.dispatch(masterId(exec), p))
   register('agent_hub_task', '查询任务执行状态、结果及审批/输入等待。completed 表示轮次结束，业务结果需按证据判断。', { task_id: { type: 'string' } }, ['task_id'], async (p, exec) => {
