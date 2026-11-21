@@ -374,7 +374,8 @@ export class Hub {
       if (!file) return reply(res, 404, { ok: false, error: 'attachment-file-missing' })
       const { bytes } = readPublishedBundle(this.attachmentDir, task.id, 'results', [file], { allowData: true })
       res.writeHead(200, {
-        'Content-Type': file.mime, 'Content-Length': bytes.length, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store',
+        'Content-Type': file.mime === 'text/html' ? 'application/octet-stream' : file.mime,
+        'Content-Length': bytes.length, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store',
         'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(file.name),
       })
       res.end(bytes); return

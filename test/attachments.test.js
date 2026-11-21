@@ -47,6 +47,7 @@ test('attachments validate the extension and contents, with CSV and JSON opt-in'
   const png = Buffer.from('89504e470d0a1a0a', 'hex')
   assert.equal(describeBundle([txt('photo.PNG', png)]).manifest[0].mime, 'image/png')
   assert.equal(describeBundle([txt('note.md', '内容')]).manifest[0].mime, 'text/markdown')
+  assert.throws(() => describeBundle([txt('report.html', Buffer.from([0xff]))]), { code: 'attachment-type' })
   for (const file of [txt('photo.png', 'plain text'), txt('note.txt', png), txt('run.exe', 'plain text'), txt('run.txt', '#!/bin/sh\n'), txt('word.docx', Buffer.from('504b0304', 'hex'))]) {
     assert.throws(() => describeBundle([file]), { code: 'attachment-type' })
   }
@@ -72,6 +73,25 @@ test('binary attachment signatures and normal DOCX containers are recognized', (
   ]) assert.equal(describeBundle([txt(name, bytes)]).manifest[0].mime, mime)
   assert.throws(() => describeBundle([txt('file.pdf', Buffer.from('a55044462d312e37', 'hex'))]), { code: 'attachment-type' })
   assert.throws(() => describeBundle([txt('letter.docx', zip({ ...docx, 'word/vbaProject.bin': 'macro' }))]), { code: 'attachment-type' })
+})
+
+test('XLSX and PPTX must contain the matching Office document and reject macros and embedded objects', () => {
+  for (const [name, mime, part, mainType] of [
+    ['sheet.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'xl/workbook.xml', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml'],
+    ['slides.pptx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation', 'ppt/presentation.xml', 'application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml'],
+  ]) {
+    const entries = {
+      '[Content_Types].xml': '<Types><Override ContentType="' + mainType + '" PartName="/' + part + '"/></Types>',
+      '_rels/.rels': '<Relationships/>',
+      [part]: '<document/>',
+    }
+    assert.equal(describeBundle([txt(name, zip(entries))]).manifest[0].mime, mime)
+    assert.throws(() => describeBundle([txt(name === 'sheet.xlsx' ? 'slides.pptx' : 'sheet.xlsx', zip(entries))]), { code: 'attachment-type' })
+    assert.throws(() => describeBundle([txt(name, zip({ ...entries, 'fake/vbaProject.bin': 'macro' }))]), { code: 'attachment-type' })
+    assert.throws(() => describeBundle([txt(name, zip({ ...entries, 'fake/embeddings/oleObject1.bin': 'object' }))]), { code: 'attachment-type' })
+    const wrongManifest = entries['[Content_Types].xml'].replace('/' + part, '/other.xml')
+    assert.throws(() => describeBundle([txt(name, zip({ ...entries, '[Content_Types].xml': wrongManifest }))]), { code: 'attachment-type' })
+  }
 })
 
 test('attachment size limits use decoded bytes and include input and output', () => {
@@ -154,6 +174,31 @@ test('master and worker exchange a multi-chunk file and master can download the 
   assert.deepEqual(Buffer.from(await response.arrayBuffer()), data)
   assert.equal((await fetch(request)).status, 401)
   assert.equal((await fetch(request.replace('master_id=master', 'master_id=other'), { headers: { Authorization: 'Bearer admin' } })).status, 400)
+})
+
+test('HTML transfers in both directions and downloads as an opaque file', async (t) => {
+  const { dir, hub, url, endpoint, enrollment } = await setup(t)
+  const adapter = new FakeAdapter()
+  const worker = await new Worker({ dbPath: join(dir, 'worker.sqlite'), config: { hub: url, ...enrollment, local_token: 'local', cwd: dir }, adapters: { harness: adapter }, localPort: 0 }).start()
+  t.after(() => worker.close())
+  await until(() => hub.listDevices('master')[0]?.endpoints[0]?.ready)
+  const html = Buffer.from('<!doctype html><meta charset="utf-8"><title>测试</title><p>结果</p>')
+  writeFileSync(join(dir, 'source.htm'), html)
+  const task = hub.dispatch('master', { endpoint_id: endpoint, prompt: 'copy the report', attachments: ['source.htm'], return_attachments: true })
+  const run = await until(() => adapter.runs[0])
+  assert.equal(run.input_attachments[0].mime, 'text/html')
+  assert.deepEqual(readFileSync(run.input_attachments[0].path), html)
+  writeFileSync(join(run.output_dir, 'report.html'), html)
+  adapter.finish(task.id, { status: 'completed', answer: 'copied' })
+  const result = await until(() => hub.task('master', task.id).result)
+  assert.equal(result.attachments[0].mime, 'text/html')
+  const query = new URLSearchParams({ master_id: 'master', task_id: task.id, name: 'report.html' })
+  const response = await fetch(url + '/v2/task/attachment?' + query, { headers: { Authorization: 'Bearer admin' } })
+  assert.equal(response.status, 200)
+  assert.equal(response.headers.get('content-type'), 'application/octet-stream')
+  assert.match(response.headers.get('content-disposition'), /^attachment;/)
+  assert.equal(response.headers.get('x-content-type-options'), 'nosniff')
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), html)
 })
 
 test('worker persists and retries a checksum rejection when the dispatch ACK is lost', async (t) => {

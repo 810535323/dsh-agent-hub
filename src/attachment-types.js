@@ -4,7 +4,10 @@ import { fail } from './util.js'
 
 const mimeByExtension = new Map([
   ['.txt', 'text/plain'], ['.md', 'text/markdown'], ['.pdf', 'application/pdf'],
+  ['.html', 'text/html'], ['.htm', 'text/html'],
   ['.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+  ['.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
+  ['.pptx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation'],
   ['.png', 'image/png'], ['.jpg', 'image/jpeg'], ['.jpeg', 'image/jpeg'],
   ['.webp', 'image/webp'], ['.gif', 'image/gif'], ['.csv', 'text/csv'], ['.json', 'application/json'],
 ])
@@ -25,9 +28,24 @@ export function attachmentMime(name, allowData) {
   return mime
 }
 
-// Inspect the ZIP directory and its bounded content-types part. A generic ZIP,
-// macro-enabled package or archive carrying executable parts is not a DOCX.
-function isDocx(bytes) {
+const officeParts = new Map([
+  ['.docx', 'word/document.xml'],
+  ['.xlsx', 'xl/workbook.xml'],
+  ['.pptx', 'ppt/presentation.xml'],
+])
+
+function hasOfficeMainPart(contentTypes, part, mime) {
+  if (!contentTypes || /macroenabled|vbaproject|activex|oleobject/i.test(contentTypes)) return false
+  for (const [tag] of contentTypes.matchAll(/<(?:[\w.-]+:)?Override\s[^<>]*>/g)) {
+    const name = /\sPartName\s*=\s*(["'])(.*?)\1/.exec(tag)?.[2]
+    const type = /\sContentType\s*=\s*(["'])(.*?)\1/.exec(tag)?.[2]
+    if (name?.toLowerCase() === '/' + part && type === mime + '.main+xml') return true
+  }
+  return false
+}
+
+// Inspect the ZIP directory and its bounded content-types part without extracting the document.
+function isOfficeDocument(bytes, part, mime) {
   if (bytes.length < 22 || bytes.readUInt32LE(0) !== 0x04034b50) return false
   let end = bytes.length - 22
   const min = Math.max(0, end - 65535)
@@ -64,9 +82,7 @@ function isDocx(bytes) {
     }
     offset = next
   }
-  return offset === end && names.has('word/document.xml') && names.has('_rels/.rels') &&
-    !!contentTypes && /application\/vnd\.openxmlformats-officedocument\.wordprocessingml\.document\.main\+xml/.test(contentTypes) &&
-    !/macroenabled|vbaproject|activex|oleobject/i.test(contentTypes)
+  return offset === end && names.has(part) && names.has('_rels/.rels') && hasOfficeMainPart(contentTypes, part, mime)
 }
 
 const readText = new TextDecoder('utf-8', { fatal: true })
@@ -74,9 +90,10 @@ const starts = (bytes, hex) => bytes.subarray(0, hex.length / 2).equals(Buffer.f
 
 export function checkAttachmentType(name, mime, bytes, allowData) {
   if (attachmentMime(name, allowData) !== mime) throw fail('attachment-type')
+  const ext = extname(name).toLowerCase()
   let valid
   try {
-    switch (extname(name).toLowerCase()) {
+    switch (ext) {
       case '.pdf': valid = /^%PDF-\d\.\d/.test(bytes.toString('latin1', 0, 8)); break
       case '.png': valid = starts(bytes, '89504e470d0a1a0a'); break
       case '.jpg':
@@ -86,7 +103,11 @@ export function checkAttachmentType(name, mime, bytes, allowData) {
         valid = bytes.length >= 16 && bytes.readUInt32LE(4) + 8 === bytes.length &&
           bytes.toString('latin1', 0, 4) === 'RIFF' && /^WEBPVP8[ LX]$/.test(bytes.toString('latin1', 8, 16))
         break
-      case '.docx': valid = isDocx(bytes); break
+      case '.docx':
+      case '.xlsx':
+      case '.pptx':
+        valid = isOfficeDocument(bytes, officeParts.get(ext), mime)
+        break
       default: {
         const text = readText.decode(bytes)
         valid = !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text) && !text.startsWith('#!')
