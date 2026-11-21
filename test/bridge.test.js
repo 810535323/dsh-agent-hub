@@ -47,7 +47,9 @@ test('Codex discovery and exact-session continuation traverse the existing Worke
   const coordinator = new MasterCoordinator(ctx, hub)
   const device = hub.enroll({ code: hub.createPair('main').code, name: 'Worker' })
   const adapter = new FakeAdapter()
-  const worker = await new Worker({ dbPath: join(dir, 'worker.sqlite'), config: { ...device, hub: 'http://127.0.0.1:' + hub.server.address().port, local_token: 'fake-local', cwd: dir, runtimes: ['harness'] }, adapters: { harness: adapter }, localPort: 0 }).start()
+  const worker = await new Worker({ dbPath: join(dir, 'worker.sqlite'), config: { ...device, hub: 'http://127.0.0.1:' + hub.server.address().port, local_token: 'fake-local', cwd: dir, runtimes: ['harness'] }, adapters: { harness: adapter }, localPort: 0,
+    codexDesktop: { platform: 'win32', invoke: async ({ action }) => { assert.equal(action, 'probe'); return { state: 'absent' } } },
+  }).start()
   try {
     await until(() => hub.listDevices('main')[0]?.endpoints[0]?.ready)
     const search = hub.dispatch('main', { endpoint_id: device.device_id + ':harness', prompt: '继续之前 Codex alpha 任务', codex: { project_path: 'D:/projects/alpha' } })
@@ -57,6 +59,8 @@ test('Codex discovery and exact-session continuation traverse the existing Worke
     assert.equal(sent.length, 0)
     const child = hub.store.get('tasks', adapter.runs[1].id)
     assert.equal(child.codex_call.session_id, 'native-codex-session')
+    assert.equal(adapter.runs[1].codex_call.session_id, child.codex_call.session_id)
+    assert.equal(adapter.runs[1].codex_request, search.request_prompt ?? '继续之前 Codex alpha 任务')
     adapter.finish(child.id, { status: 'completed', answer: JSON.stringify({ answer: '续写完成', codex_session: { session_id: 'native-codex-session', cwd: 'D:/projects/alpha', state: 'idle' }, verification: ['passed'] }) })
     await until(() => hub.store.get('notifications', noticeId(hub.store.get('tasks', child.id)))?.state === 'sent')
     assert.equal(sent.length, 1); assert.match(sent[0][2], /主机总结/)

@@ -112,7 +112,10 @@ export class Hub {
     }
     this.store.transaction(() => {
       this.store.put('tasks', task)
-      this.store.enqueue(frame('task.dispatch', { runtime: task.runtime, session_id: task.session_id, prompt }, taskFields(task)))
+      const codex = ['search', 'resume'].includes(task.codex_call?.mode)
+        ? { codex_call: task.codex_call, ...(task.codex_call.mode === 'resume' ? { codex_request: task.request_prompt } : {}) }
+        : {}
+      this.store.enqueue(frame('task.dispatch', { runtime: task.runtime, session_id: task.session_id, prompt, ...codex }, taskFields(task)))
       onPersist?.(task)
     })
     this.flush(this.connections.get(device.id))
@@ -224,7 +227,8 @@ export class Hub {
         if (!['accepted', 'starting', 'running', 'uncertain'].includes(m.payload.status)) throw fail('invalid-task-state')
         const rank = { dispatched: 0, accepted: 1, starting: 2, running: 3, uncertain: 4 }
         if (!TERMINAL.has(task.status) && (rank[m.payload.status] >= (rank[task.status] ?? 0) || (task.status === 'uncertain' && m.payload.status === 'running' && m.payload.native_turn_id))) {
-          this.store.put('tasks', { ...task, status: m.payload.status, connection_lost: false, native_turn_id: typeof m.payload.native_turn_id === 'string' ? m.payload.native_turn_id : task.native_turn_id })
+          const reason = m.payload.status === 'uncertain' && typeof m.payload.reason === 'string' && /^[a-zA-Z0-9_/-]{1,100}$/.test(m.payload.reason) ? m.payload.reason : undefined
+          this.store.put('tasks', { ...task, status: m.payload.status, reason, connection_lost: false, native_turn_id: typeof m.payload.native_turn_id === 'string' ? m.payload.native_turn_id : task.native_turn_id })
           if (m.payload.status === 'uncertain' && (!this.store.get('mailbox', task.id) || task.status !== 'uncertain')) this.store.put('mailbox', { id: task.id, task_id: task.id, master_id: task.master_id, state: 'pending', created_at: now() })
         }
       } else if (m.type === 'task.result') {

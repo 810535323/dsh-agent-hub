@@ -8,13 +8,15 @@ import { sameSecret, now, fail, safeError, sleep, writeConfig } from './util.js'
 import { join } from 'node:path'
 import { clientTLS } from './transport.js'
 import { requestUnpair, finishUnpair } from './unpair.js'
+import { CodexDesktop } from './adapters/codex-desktop.js'
 
 export class Worker {
-  constructor({ dbPath, config, adapters, localPort = 9451, home, onUnpaired }) {
+  constructor({ dbPath, config, adapters, localPort = 9451, home, onUnpaired, codexDesktop }) {
     if (Object.keys(adapters).some((runtime) => runtime !== 'harness')) throw fail('harness-only-use-local-subagent')
     this.home = home; this.onUnpaired = onUnpaired
     this.clientTLS = clientTLS(config)
     this.store = new Store(dbPath); this.config = config; this.adapters = adapters; this.localPort = localPort
+    this.codexDesktop = new CodexDesktop(this.store, codexDesktop)
     this.running = new Set(); this.refreshing = false; this.stopped = false; this.instance = randomUUID()
     this.executions = new Set(); this.controlsApplying = new Set()
     this.bindingChanges = new Set(); this.runtimeErrors = new Map(); this.checks = new Map()
@@ -79,7 +81,7 @@ export class Worker {
           this.store.put('bindings', { id: runtime, session_id: result.session_id, version: changed ? before.version + 1 : before?.version || 1, ready: true, context_reset: !!changed || before?.context_reset === true })
           for (const task of this.store.all('tasks').filter((t) => t.runtime === runtime && t.status === 'uncertain')) {
             try {
-              const result = await adapter.reconcile(task)
+              const result = this.codexDesktop.submission(task) ? await this.codexDesktop.reconcile(task) : await adapter.reconcile(task)
               if (result && TERMINAL.has(result.status)) this.finish(task.id, result)
             } catch {}
           }
@@ -143,7 +145,8 @@ export class Worker {
       if (task && !matchesTask(task, m)) throw fail('task-mismatch')
       this.store.transaction(() => {
         if (!task) {
-          task = { id: m.task_id, attempt_id: m.attempt_id, binding_version: m.binding_version, runtime: m.payload.runtime, session_id: b.session_id, prompt: m.payload.prompt, status: 'accepted', created_at: now() }
+          task = { id: m.task_id, attempt_id: m.attempt_id, binding_version: m.binding_version, runtime: m.payload.runtime, session_id: b.session_id, prompt: m.payload.prompt, status: 'accepted', created_at: now(),
+            ...(m.payload.codex_call ? { codex_call: m.payload.codex_call, codex_request: m.payload.codex_request } : {}) }
           this.store.put('tasks', task); this.emitState(task)
         }
         this.store.received(m, ack)
@@ -174,7 +177,14 @@ export class Worker {
     try {
       if (c.type === 'task.cancel') {
         if (!TERMINAL.has(t.status)) {
-          if (t.status !== 'accepted') await this.adapters[t.runtime].cancel(t)
+          if (t.status !== 'accepted') {
+            const cancellation = this.codexDesktop.cancel(t)
+            if (cancellation === 'requires-local-stop') {
+              this.store.put('controls', { ...c, state: 'requires-local-action', reason: 'codex-desktop-stop-in-app' })
+              return
+            }
+            if (!cancellation) await this.adapters[t.runtime].cancel(t)
+          }
           if (t.status === 'accepted') this.finish(t.id, { status: 'cancelled' })
         }
       } else if (!TERMINAL.has(t.status)) {
@@ -188,7 +198,7 @@ export class Worker {
     } catch { /* Keep a durable control request for reconciliation, never fabricate approval. */ }
     finally { this.controlsApplying.delete(id) }
   }
-  emitState(task) { this.store.enqueue(frame('task.state', { status: task.status, ...(task.native_turn_id ? { native_turn_id: String(task.native_turn_id) } : {}) }, taskFields(task))) }
+  emitState(task) { this.store.enqueue(frame('task.state', { status: task.status, ...(task.native_turn_id ? { native_turn_id: String(task.native_turn_id) } : {}), ...(task.status === 'uncertain' && task.reason ? { reason: task.reason } : {}) }, taskFields(task))) }
   update(id, fields) {
     const task = this.store.get('tasks', id); if (!task || TERMINAL.has(task.status)) return
     const next = { ...task, ...fields }
@@ -228,10 +238,11 @@ export class Worker {
       const task = this.store.all('tasks').find((t) => t.runtime === runtime && t.status === 'accepted')
       if (!task) continue
       this.running.add(runtime); this.update(task.id, { status: 'starting' })
-      const execution = Promise.resolve().then(() => adapter.run(task, {
+      const hooks = {
         started: (turn) => this.update(task.id, { status: 'running', native_turn_id: String(turn) }),
         interaction: (value) => this.interaction(task.id, value), resolved: (id) => this.resolveInteraction(task.id, id),
-      })).then((result) => this.finish(task.id, result)).catch((e) => {
+      }
+      const execution = this.codexDesktop.run(task, hooks).then(result => result ?? adapter.run(task, hooks)).then((result) => this.finish(task.id, result)).catch((e) => {
         this.update(task.id, { status: 'uncertain', reason: safeError(e) })
       }).finally(() => { this.running.delete(runtime); this.executions.delete(execution); this.schedule() })
       this.executions.add(execution)
@@ -336,6 +347,7 @@ export class Worker {
   close() { return this.closing ??= this.closeOnce() }
   async closeOnce() {
     this.stopped = true; clearInterval(this.timer); clearTimeout(this.reconnectTimer)
+    this.codexDesktop.close()
     this.ws?.terminate(); this.harnessSocket?.terminate()
     for (const check of this.checks.values()) { clearTimeout(check.timer); check.reject(fail('worker-stopped')) }; this.checks.clear()
     for (const adapter of Object.values(this.adapters)) await adapter.close?.()

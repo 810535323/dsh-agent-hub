@@ -2,7 +2,17 @@
 
 简体中文 | [English](CODEX.en.md)
 
-Codex 由目标设备的 Harness 本地 sub agent/工具调用，没有独立 Codex Worker。主机增加调用选择和会话检索策略，不改变从机协议；已绑定从机无需重新安装或配对，但需要本地工具支持真实 Codex 会话的查询、运行状态核对和按编号恢复。
+目标设备的 Harness 插件负责调度 Codex。启用 Windows 桌面续写需要同步升级主机和从机插件，原有配对继续有效。
+
+- Windows 上同一登录会话内有可用的 ChatGPT/Codex 桌面窗口时，从机用本机 Codex 索引找会话，再用 UI Automation 续写。需要 PowerShell 7、可见窗口、受支持的中英文控件，以及左栏中唯一匹配的项目和会话标题。发送前使用默认的 Ctrl+Alt+L 快捷键复制会话链接，核对精确的原生编号，然后恢复剪贴板。Codex 审批在桌面端处理。
+- 桌面端未运行时，续写交给原有 Harness 本地工具，通过 Codex CLI 按会话编号恢复。无窗口的普通 CLI 进程不算桌面端。新任务继续走原有 Harness 工具。
+- 会话忙碌、窗口不可用、存在草稿、标题不唯一或无法验证日志时，任务停下并报告原因。点击后如果尚无确切回执，状态为待核查，插件继续读取该轮结果。需要中断已经发送的轮次时，在 Codex 桌面手动停止。
+
+本机探测可从插件根目录执行。它只检查进程和窗口：
+
+~~~powershell
+'{"action":"probe"}' | powershell.exe -NoProfile -NonInteractive -STA -File src/adapters/codex-gui-bridge.ps1
+~~~
 
 | 用户意图 | 选择与行为 |
 | --- | --- |
@@ -26,4 +36,4 @@ Codex 由目标设备的 Harness 本地 sub agent/工具调用，没有独立 Co
 
 `agent_hub_task` 返回检索任务的 `codex_resolution` 和 `followup_task`。检索完成不代表用户目标完成；成功检索属于内部阶段，不单独推送微信。最终执行结果仍先由主机 AI 总结，再统一投递一次。原检索编号可以取消关联后续任务；已取消的检索即使晚到结果也不会再触发续写。
 
-本地工具提供原生编号时保存任务与会话元数据，以便后续查找；不上传完整对话、思考或原始命令输出。工具不提供编号时标记 `codex_tracking=unavailable`，不能宣称已有可恢复绑定。测试使用模拟 Codex 适配器验证完整任务链，真实会话查询/恢复能力由各设备本地 Harness 工具提供；没有能力时明确报告，不编造会话。
+本地工具提供原生编号时保存任务与会话元数据，以便后续查找。工具不提供编号时标记 `codex_tracking=unavailable`。桌面联动从选定会话日志核对本任务标记和新轮次，只回传最终答复和会话元数据。

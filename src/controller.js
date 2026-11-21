@@ -10,6 +10,7 @@ import { hubUrl } from './transport.js'
 import { releaseIndex } from './releases.js'
 import { workerHome, dataHome } from './installation.js'
 import { autostartRegistration, removeAutostart } from './autostart.js'
+import { inspectSession } from './harness-host.js'
 
 export class PluginController {
   constructor(ctx, config = {}) {
@@ -120,7 +121,7 @@ export class PluginController {
     const targets = await this.targets()
     const target = targets.find((t) => t.bot_id === input.bot_id && t.target_id === input.target_id && t.sync_enabled)
     if (!target || target.session_id !== input.session_id) throw fail('select-existing-weixin-synced-session')
-    const inspected = await this.ctx.sessionController.inspect(input.session_id)
+    const inspected = await inspectSession(this.ctx, input.session_id)
     if (inspected.meta.id !== input.session_id) throw fail('session-mismatch')
     return this.master.hub.bindMaster(input)
   }

@@ -13,11 +13,22 @@ const text = (content = []) => content.filter((b) => b.type === 'text').map((b) 
 const codeOf = (e) => e?.code || e?.failure?.code
 const missing = (e) => ['session/not-found', 'session-not-found', 'SESSION_QUERY_SESSION_NOT_FOUND'].includes(codeOf(e)) || e?.constructor?.name === 'ApiSessionNotFound'
 
-// Native Host integration verified against the installed Harness 0.2.1-rc.2.
+// Harness 0.2.2 replaced sessionController.inspect with passive Session queries.
+// Copy the snapshot before releasing its observation; never resume an Agent to read it.
+export async function inspectSession(ctx, id) {
+  if (typeof ctx.sessionController?.inspect === 'function') return ctx.sessionController.inspect(id)
+  const query = ctx.get?.('sessionQuery')
+  if (typeof query?.observeSession !== 'function') throw fail('unsupported-harness-host')
+  const observation = await query.observeSession(id, { signal: new AbortController().signal, projectionMode: 'none' })
+  try { return { meta: { ...observation.header }, events: [...observation.events] } }
+  finally { observation[Symbol.dispose]() }
+}
+
+// Native Host integration supports the legacy and 0.2.2 passive inspection APIs.
 // Uses the Host's composition-aware resolver; never resumes a bare agent without its preset.
 export class HarnessHost {
   constructor(ctx) {
-    if (!ctx.sessionController?.inspect || !ctx.sessionController?.resolveAgent || !ctx.typertGateway?.invoke) throw fail('unsupported-harness-host')
+    if (!(typeof ctx.sessionController?.inspect === 'function' || typeof ctx.get?.('sessionQuery')?.observeSession === 'function') || !ctx.sessionController?.resolveAgent || !ctx.typertGateway?.invoke) throw fail('unsupported-harness-host')
     this.ctx = ctx; this.active = new Map(); this.interactions = new Map()
     this.disposers = [
       ctx.on('session/event', (session, event) => this.event(session, event), { global: true }),
@@ -27,7 +38,7 @@ export class HarnessHost {
     this.peer = ctx.connection?.createPeer?.({ principal: { kind: 'owner' }, interactions: 'none' })
   }
   invoke(method, request) { return this.ctx.typertGateway.invoke({ namespace: 'session', method, args: { request }, ...(this.peer ? { peer: this.peer } : {}) }) }
-  async inspect(id) { return this.ctx.sessionController.inspect(id) }
+  async inspect(id) { return inspectSession(this.ctx, id) }
   // True when the exact injected message reached the session (as a user message
   // or as a spliced inbox entry), so a pending callback is not re-submitted
   // while its turn is still running.

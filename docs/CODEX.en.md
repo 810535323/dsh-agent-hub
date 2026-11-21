@@ -2,7 +2,17 @@
 
 [简体中文](CODEX.md) | English
 
-The target device's Harness calls Codex through local subagents/tools. There is no standalone Codex Worker. Routing is implemented on the Hub using the existing worker protocol, so bound workers need no reinstall or pairing change. Their local tools must support native Codex session discovery, live state checks and explicit-ID resume.
+The target device's Harness plugin coordinates Codex. Upgrade the Hub and worker plugins to use Windows desktop continuation. Existing pairings remain valid.
+
+- When an interactive ChatGPT/Codex desktop window is running in the same Windows login session, the worker resolves the native thread through the local Codex index and continues in the window using UI Automation. This requires PowerShell 7, a visible window, supported Chinese or English controls, and a unique project and thread title in the sidebar. Before sending, the worker verifies the exact thread ID using the default Ctrl+Alt+L Copy chat deep link shortcut, then restores the clipboard. Handle Codex approvals in the desktop app.
+- When the desktop app is absent, the existing Harness tools resume the exact thread through Codex CLI. Headless CLI processes do not count as the desktop app. New tasks still use the existing Harness tools.
+- A busy thread, inaccessible window, existing draft, ambiguous title or unverifiable log blocks submission. After a click with no matching confirmation, the worker marks the task uncertain and checks for the original turn's result. To interrupt an already submitted turn, stop it in the desktop app.
+
+Run this read-only process/window probe from the plugin directory:
+
+~~~powershell
+'{"action":"probe"}' | powershell.exe -NoProfile -NonInteractive -STA -File src/adapters/codex-gui-bridge.ps1
+~~~
 
 | Intent | Behavior |
 | --- | --- |
@@ -19,4 +29,4 @@ Discovery returns only native session ID, title, absolute project directory, upd
 
 `agent_hub_task` exposes `codex_resolution` and `followup_task`. Successful discovery is an internal step, not completion of the user request, and produces no separate WeChat report. The final execution result is summarized by the main AI and delivered once. Cancelling the original search ID cancels its follow-up; late results cannot restart a cancelled search.
 
-Native session metadata is stored for later lookup when available. Full conversations, reasoning and raw command output are not synchronized. Missing recoverable IDs are marked `codex_tracking=unavailable`; they must not be reported as a saved binding. Automated end-to-end tests use a simulated Codex adapter. Actual native discovery/resume depends on each worker's local Harness tools; unsupported capabilities are reported rather than fabricated.
+Native session metadata is stored for later lookup when available. Missing recoverable IDs are marked `codex_tracking=unavailable`. The desktop bridge checks the task marker and new turn in the selected thread log, then returns the final reply and session metadata.
