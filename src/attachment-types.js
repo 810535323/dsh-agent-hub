@@ -5,6 +5,7 @@ import { fail } from './util.js'
 const mimeByExtension = new Map([
   ['.txt', 'text/plain'], ['.md', 'text/markdown'], ['.pdf', 'application/pdf'],
   ['.html', 'text/html'], ['.htm', 'text/html'],
+  ['.zip', 'application/zip'],
   ['.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
   ['.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
   ['.pptx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation'],
@@ -44,18 +45,49 @@ function hasOfficeMainPart(contentTypes, part, mime) {
   return false
 }
 
-// Inspect the ZIP directory and its bounded content-types part without extracting the document.
-function isOfficeDocument(bytes, part, mime) {
-  if (bytes.length < 22 || bytes.readUInt32LE(0) !== 0x04034b50) return false
+function zipDirectory(bytes) {
+  if (bytes.length < 22) return null
   let end = bytes.length - 22
   const min = Math.max(0, end - 65535)
   for (; end >= min; end--) {
     if (bytes.readUInt32LE(end) === 0x06054b50 && end + 22 + bytes.readUInt16LE(end + 20) === bytes.length) break
   }
-  if (end < min || bytes.readUInt32LE(end + 4) !== 0) return false
+  if (end < min || bytes.readUInt32LE(end + 4) !== 0) return null
   const count = bytes.readUInt16LE(end + 10)
-  let offset = bytes.readUInt32LE(end + 16)
-  if (!count || count !== bytes.readUInt16LE(end + 8) || offset + bytes.readUInt32LE(end + 12) !== end) return false
+  const start = bytes.readUInt32LE(end + 16)
+  if (count !== bytes.readUInt16LE(end + 8) || start + bytes.readUInt32LE(end + 12) !== end) return null
+  return { count, start, end }
+}
+
+// ZIP attachments are opaque. Validate record bounds without decompressing the entries.
+function isZip(bytes) {
+  const directory = zipDirectory(bytes)
+  if (!directory) return false
+  const { count, start, end } = directory
+  if (count === 0) return start === 0 && end === 0
+  if (bytes.readUInt32LE(0) !== 0x04034b50) return false
+  let offset = start
+  for (let i = 0; i < count; i++) {
+    if (offset + 46 > end || bytes.readUInt32LE(offset) !== 0x02014b50 || bytes.readUInt16LE(offset + 34) !== 0) return false
+    const length = bytes.readUInt16LE(offset + 28)
+    const next = offset + 46 + length + bytes.readUInt16LE(offset + 30) + bytes.readUInt16LE(offset + 32)
+    if (!length || next > end) return false
+    const local = bytes.readUInt32LE(offset + 42)
+    if (local + 30 > start || bytes.readUInt32LE(local) !== 0x04034b50 || bytes.readUInt16LE(local + 26) !== length) return false
+    const data = local + 30 + length + bytes.readUInt16LE(local + 28)
+    if (data + bytes.readUInt32LE(offset + 20) > start) return false
+    if (!bytes.subarray(local + 30, local + 30 + length).equals(bytes.subarray(offset + 46, offset + 46 + length))) return false
+    offset = next
+  }
+  return offset === end
+}
+
+// Inspect the ZIP directory and its bounded content-types part without extracting the document.
+function isOfficeDocument(bytes, part, mime) {
+  const directory = zipDirectory(bytes)
+  if (!directory?.count || bytes.readUInt32LE(0) !== 0x04034b50) return false
+  const { count, start, end } = directory
+  let offset = start
   const names = new Set()
   let contentTypes
   for (let i = 0; i < count; i++) {
@@ -95,6 +127,7 @@ export function checkAttachmentType(name, mime, bytes, allowData) {
   try {
     switch (ext) {
       case '.pdf': valid = /^%PDF-\d\.\d/.test(bytes.toString('latin1', 0, 8)); break
+      case '.zip': valid = isZip(bytes); break
       case '.png': valid = starts(bytes, '89504e470d0a1a0a'); break
       case '.jpg':
       case '.jpeg': valid = starts(bytes, 'ffd8ff'); break

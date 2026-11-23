@@ -94,6 +94,19 @@ test('XLSX and PPTX must contain the matching Office document and reject macros 
   }
 })
 
+test('ZIP attachments accept single-volume archives and reject truncated or invalid structure', () => {
+  const archive = zip({ 'reports/summary.md': 'report' })
+  const brokenEntry = Buffer.from(archive)
+  const directory = archive.readUInt32LE(archive.length - 6)
+  brokenEntry.writeUInt32LE(directory, directory + 42)
+  for (const valid of [archive, zip({})]) {
+    assert.equal(describeBundle([txt('reports.ZIP', valid)]).manifest[0].mime, 'application/zip')
+  }
+  for (const invalid of [Buffer.from('text'), archive.subarray(0, -1), brokenEntry]) {
+    assert.throws(() => describeBundle([txt('reports.zip', invalid)]), { code: 'attachment-type' })
+  }
+})
+
 test('attachment size limits use decoded bytes and include input and output', () => {
   const data = Buffer.alloc(10 * MiB, 97)
   const first = { name: 'one.txt', bytes: data }
@@ -176,22 +189,29 @@ test('master and worker exchange a multi-chunk file and master can download the 
   assert.equal((await fetch(request.replace('master_id=master', 'master_id=other'), { headers: { Authorization: 'Bearer admin' } })).status, 400)
 })
 
-test('HTML transfers in both directions and downloads as an opaque file', async (t) => {
+test('HTML and ZIP transfer in both directions and download as files', async (t) => {
   const { dir, hub, url, endpoint, enrollment } = await setup(t)
   const adapter = new FakeAdapter()
   const worker = await new Worker({ dbPath: join(dir, 'worker.sqlite'), config: { hub: url, ...enrollment, local_token: 'local', cwd: dir }, adapters: { harness: adapter }, localPort: 0 }).start()
   t.after(() => worker.close())
   await until(() => hub.listDevices('master')[0]?.endpoints[0]?.ready)
   const html = Buffer.from('<!doctype html><meta charset="utf-8"><title>测试</title><p>结果</p>')
+  const archive = zip({ 'reports/summary.html': html })
   writeFileSync(join(dir, 'source.htm'), html)
-  const task = hub.dispatch('master', { endpoint_id: endpoint, prompt: 'copy the report', attachments: ['source.htm'], return_attachments: true })
+  writeFileSync(join(dir, 'reports.zip'), archive)
+  const task = hub.dispatch('master', { endpoint_id: endpoint, prompt: 'copy the reports', attachments: ['source.htm', 'reports.zip'], return_attachments: true })
   const run = await until(() => adapter.runs[0])
   assert.equal(run.input_attachments[0].mime, 'text/html')
   assert.deepEqual(readFileSync(run.input_attachments[0].path), html)
+  assert.equal(run.input_attachments[1].mime, 'application/zip')
+  assert.deepEqual(readFileSync(run.input_attachments[1].path), archive)
+  assert.equal(existsSync(join(dir, '.agent-hub-attachments', task.id, 'inputs', 'reports')), false)
   writeFileSync(join(run.output_dir, 'report.html'), html)
+  writeFileSync(join(run.output_dir, 'result.zip'), archive)
   adapter.finish(task.id, { status: 'completed', answer: 'copied' })
   const result = await until(() => hub.task('master', task.id).result)
-  assert.equal(result.attachments[0].mime, 'text/html')
+  assert.equal(result.attachments.find(file => file.name === 'report.html').mime, 'text/html')
+  assert.equal(result.attachments.find(file => file.name === 'result.zip').mime, 'application/zip')
   const query = new URLSearchParams({ master_id: 'master', task_id: task.id, name: 'report.html' })
   const response = await fetch(url + '/v2/task/attachment?' + query, { headers: { Authorization: 'Bearer admin' } })
   assert.equal(response.status, 200)
@@ -199,6 +219,11 @@ test('HTML transfers in both directions and downloads as an opaque file', async 
   assert.match(response.headers.get('content-disposition'), /^attachment;/)
   assert.equal(response.headers.get('x-content-type-options'), 'nosniff')
   assert.deepEqual(Buffer.from(await response.arrayBuffer()), html)
+  query.set('name', 'result.zip')
+  const download = await fetch(url + '/v2/task/attachment?' + query, { headers: { Authorization: 'Bearer admin' } })
+  assert.equal(download.status, 200)
+  assert.equal(download.headers.get('content-type'), 'application/zip')
+  assert.deepEqual(Buffer.from(await download.arrayBuffer()), archive)
 })
 
 test('worker persists and retries a checksum rejection when the dispatch ACK is lost', async (t) => {
