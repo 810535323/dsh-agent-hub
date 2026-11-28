@@ -22,10 +22,18 @@ export function clientTLS(config) {
 // The same explicit trust anchor is used for enrollment and the long-lived WSS connection.
 // Do not disable certificate or hostname verification for IP-address connections.
 export function postJson(url, payload, tls = {}) {
+  const data = Buffer.from(JSON.stringify(payload))
+  return requestJson(url, {
+    ...tls, method: 'POST', headers: { ...tls.headers, 'Content-Type': 'application/json', 'Content-Length': data.length },
+  }, data)
+}
+
+export function getJson(url, tls = {}) { return requestJson(url, { ...tls, method: 'GET' }) }
+
+function requestJson(url, options, data) {
   return new Promise((resolve, reject) => {
-    const data = Buffer.from(JSON.stringify(payload))
     const transport = new URL(url).protocol === 'https:' ? https : http
-    const request = transport.request(url, { ...tls, method: 'POST', headers: { ...tls.headers, 'Content-Type': 'application/json', 'Content-Length': data.length } }, (response) => {
+    const request = transport.request(url, options, (response) => {
       const chunks = []; let size = 0
       response.on('data', (chunk) => {
         size += chunk.length

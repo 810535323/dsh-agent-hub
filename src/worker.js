@@ -9,17 +9,22 @@ import { join } from 'node:path'
 import { clientTLS } from './transport.js'
 import { requestUnpair, finishUnpair } from './unpair.js'
 import { CodexDesktop } from './adapters/codex-desktop.js'
+import { DESKTOP_PROFILE, hasDesktopProfile, isDesktopRuntime } from './runtime-kind.js'
 import {
   ATTACHMENTS, ATTACHMENT_DATA, CHUNK_TYPE, AttachmentReceiver, attachmentCapabilities, peerCapabilities,
-  attachmentBytes, attachmentError, peerAttachmentError, collectOutput, publishBundle, sendAttachmentMessage, taskAttachmentDirectory,
+  attachmentBytes, attachmentError, attachmentPrompt, peerAttachmentError, collectOutput, publishBundle, sendAttachmentMessage, taskAttachmentDirectory,
 } from './attachments.js'
 
 export class Worker {
   constructor({ dbPath, config, adapters, localPort = 9451, home, onUnpaired, codexDesktop }) {
-    if (Object.keys(adapters).some((runtime) => runtime !== 'harness')) throw fail('harness-only-use-local-subagent')
+    const runtimes = Object.keys(adapters)
+    const desktop = runtimes.find(isDesktopRuntime)
+    if (desktop ? runtimes.length !== 1 || !hasDesktopProfile(config, desktop) : runtimes.some(runtime => runtime !== 'harness')) throw fail('harness-only-use-local-subagent')
+    this.desktopRuntime = desktop
     this.home = home; this.onUnpaired = onUnpaired
     this.clientTLS = clientTLS(config)
     this.store = new Store(dbPath); this.config = config; this.adapters = adapters; this.localPort = localPort
+    if (desktop) adapters[desktop].setStore?.(this.store)
     this.attachmentDir = config.cwd && join(config.cwd, '.agent-hub-attachments')
     this.capabilities = attachmentCapabilities(config.allow_attachment_data ?? process.env.AGENT_HUB_ATTACHMENT_DATA === '1')
     this.peerCapabilities = []
@@ -48,9 +53,12 @@ export class Worker {
   async start() {
     await new Promise((resolve, reject) => { this.server.once('error', reject); this.server.listen(this.localPort, '127.0.0.1', resolve) })
     for (const task of this.store.all('tasks').filter((t) => !TERMINAL.has(t.status))) {
-      // Even accepted tasks are not replayed after a cold start without native evidence.
-      this.store.put('tasks', { ...task, status: 'uncertain', reason: 'worker-restarted' })
-      this.emitState({ ...task, status: 'uncertain' })
+      if (this.desktopRuntime && task.status === 'accepted') {
+        this.finish(task.id, { status: 'interrupted', reason: 'worker-restarted-before-start' })
+      } else {
+        this.store.put('tasks', { ...task, status: 'uncertain', reason: 'worker-restarted' })
+        this.emitState({ ...task, status: 'uncertain' })
+      }
     }
     for (const binding of this.store.all('bindings')) this.markUnavailable(binding.id)
     void this.refresh(); this.connect()
@@ -67,9 +75,12 @@ export class Worker {
     return this
   }
   endpoints() {
+    const uncertain = this.desktopRuntime && this.store.all('tasks').some(t => t.runtime === this.desktopRuntime && t.status === 'uncertain')
     return Object.keys(this.adapters).map((runtime) => {
       const b = this.store.get('bindings', runtime)
-      return { runtime, binding_version: b?.version || 1, session_id: b?.session_id || null, ready: b?.ready === true, context_reset: b?.context_reset === true, ...(this.runtimeErrors.has(runtime) ? { unavailable_reason: this.runtimeErrors.get(runtime) } : {}) }
+      const binding = this.desktopRuntime && this.bindingChanges.has(runtime)
+      const reason = uncertain ? 'desktop-execution-requires-reconciliation' : binding ? 'desktop-session-binding' : this.runtimeErrors.get(runtime)
+      return { runtime, binding_version: b?.version || 1, session_id: b?.session_id || null, ready: b?.ready === true && !uncertain && !binding, context_reset: b?.context_reset === true, ...(reason ? { unavailable_reason: reason } : {}) }
     })
   }
   markUnavailable(runtime) { const b = this.store.get('bindings', runtime); if (b) this.store.put('bindings', { ...b, ready: false }) }
@@ -80,22 +91,32 @@ export class Worker {
         this.refreshingRuntimes.add(runtime); this.refreshing = true
         const before = this.store.get('bindings', runtime)
         try {
+          if (this.desktopRuntime) await this.reconcileTasks(runtime, adapter)
+          if (this.desktopRuntime && !before?.session_id) throw fail('desktop-session-not-bound')
           const result = await adapter.ensure(before, this.config.cwd)
           if (typeof result?.session_id !== 'string' || !result.session_id) throw fail('invalid-session-identity')
           const changed = before?.session_id && before.session_id !== result.session_id
+          if (changed && this.desktopRuntime) throw fail('session-mismatch')
           if (this.stopped) return
           this.runtimeErrors.delete(runtime)
           if (changed) for (const t of this.store.all('tasks').filter((t) => t.runtime === runtime && t.status === 'accepted')) this.finish(t.id, { status: 'interrupted', reason: 'binding-replaced-before-start' })
           this.store.put('bindings', { id: runtime, session_id: result.session_id, version: changed ? before.version + 1 : before?.version || 1, ready: true, context_reset: !!changed || before?.context_reset === true })
-          for (const task of this.store.all('tasks').filter((t) => t.runtime === runtime && t.status === 'uncertain')) {
-            try {
-              const result = this.codexDesktop.submission(task) ? await this.codexDesktop.reconcile(task) : await adapter.reconcile(task)
-              if (result && TERMINAL.has(result.status)) this.finish(task.id, result)
-            } catch {}
-          }
+          if (!this.desktopRuntime) await this.reconcileTasks(runtime, adapter)
         } catch (e) { this.runtimeErrors.set(runtime, safeError(e)); this.markUnavailable(runtime) }
-        finally { this.refreshingRuntimes.delete(runtime); this.refreshing = this.refreshingRuntimes.size > 0; if (!this.stopped) this.announce() }
+        finally {
+          this.refreshingRuntimes.delete(runtime); this.refreshing = this.refreshingRuntimes.size > 0
+          if (!this.stopped) { this.announce(); if (this.desktopRuntime) this.schedule() }
+        }
     }))
+  }
+  async reconcileTasks(runtime, adapter) {
+    for (const task of this.store.all('tasks').filter(t => t.runtime === runtime && t.status === 'uncertain')) {
+      try {
+        const useDesktopBridge = !this.desktopRuntime && this.codexDesktop.submission(task)
+        const result = useDesktopBridge ? await this.codexDesktop.reconcile(task) : await adapter.reconcile(task)
+        if (result && TERMINAL.has(result.status)) this.finish(task.id, result)
+      } catch {}
+    }
   }
   connect() {
     if (this.stopped || this.unpaired || this.revoked) return
@@ -130,7 +151,7 @@ export class Worker {
     const endpoints = this.endpoints(); const signature = JSON.stringify(endpoints)
     if (force || signature !== this.lastAnnouncement) {
       this.lastAnnouncement = signature
-      this.send(frame('hello', { instance_id: this.instance, endpoints, protocol_version: PROTOCOL_VERSION, capabilities: this.capabilities }))
+      this.send(frame('hello', { instance_id: this.instance, endpoints, protocol_version: PROTOCOL_VERSION, capabilities: this.capabilities, ...(this.desktopRuntime ? { worker_profile: DESKTOP_PROFILE } : {}) }))
     }
   }
   receive(m) {
@@ -141,6 +162,10 @@ export class Worker {
       return
     }
     if (m.type === 'hello.ready') {
+      if (this.desktopRuntime && (m.payload.worker_profile !== DESKTOP_PROFILE || m.payload.runtime !== this.desktopRuntime)) {
+        this.connection_error = 'hub-does-not-support-desktop-workers'
+        throw fail(this.connection_error)
+      }
       this.peerCapabilities = peerCapabilities(m.payload, PROTOCOL_VERSION)
       this.ready = true
       for (const t of this.store.all('tasks').filter((t) => ['accepted', 'starting', 'running', 'uncertain'].includes(t.status))) this.emitState(t)
@@ -158,21 +183,28 @@ export class Worker {
     let task = this.store.get('tasks', m.task_id)
     const ack = frame('ack', { ack_id: m.message_id, persisted: true, received_at: now() }, { task_id: m.task_id, attempt_id: m.attempt_id, binding_version: m.binding_version })
     if (m.type === 'task.dispatch') {
-      if (m.payload.runtime !== 'harness') throw fail('harness-only-use-local-subagent')
+      if (m.payload.runtime !== (this.desktopRuntime || 'harness') || this.desktopRuntime && !this.ready) throw fail('worker-profile-mismatch')
       const b = this.store.get('bindings', m.payload.runtime)
-      if (!b?.ready || b.version !== m.binding_version || b.session_id !== m.payload.session_id) throw fail('binding-mismatch')
+      const bindingMismatch = !b?.ready || b.version !== m.binding_version || b.session_id !== m.payload.session_id
+      if (bindingMismatch && !this.desktopRuntime) throw fail('binding-mismatch')
       if (task && !matchesTask(task, m)) throw fail('task-mismatch')
       this.store.transaction(() => {
         if (!task) {
-          task = { id: m.task_id, attempt_id: m.attempt_id, binding_version: m.binding_version, runtime: m.payload.runtime, session_id: b.session_id, prompt: m.payload.prompt, status: 'accepted', created_at: now(),
+          task = { id: m.task_id, attempt_id: m.attempt_id, binding_version: m.binding_version, runtime: m.payload.runtime, session_id: m.payload.session_id, prompt: m.payload.prompt, status: 'accepted', created_at: now(),
             ...(m.payload.codex_call ? { codex_call: m.payload.codex_call, codex_request: m.payload.codex_request } : {}) }
-          try { Object.assign(task, this.receiveDispatchAttachments(m)) }
+          try { if (!bindingMismatch) Object.assign(task, this.receiveDispatchAttachments(m)) }
           catch (error) {
             this.attachmentReceiver.reset()
             const code = ack.payload.attachment_error = attachmentError(error)
             const result = { ...resultOnly({ status: 'failed', reason: code }), attachment_error: code }
             task = { ...task, status: 'failed', result, rejected_dispatch_id: m.message_id, finished_at: now() }
             // Reconnect can deliver the rejection even if the dispatch ACK was lost.
+            this.store.enqueue(frame('task.result', result, taskFields(task)))
+          }
+          if (bindingMismatch) {
+            this.attachmentReceiver.reset()
+            const result = resultOnly({ status: 'interrupted', reason: 'binding-changed-before-start' })
+            task = { ...task, status: result.status, result, finished_at: now() }
             this.store.enqueue(frame('task.result', result, taskFields(task)))
           }
           this.store.put('tasks', task)
@@ -227,7 +259,7 @@ export class Worker {
       if (c.type === 'task.cancel') {
         if (!TERMINAL.has(t.status)) {
           if (t.status !== 'accepted') {
-            const cancellation = this.codexDesktop.cancel(t)
+            const cancellation = !this.desktopRuntime && this.codexDesktop.cancel(t)
             if (cancellation === 'requires-local-stop') {
               this.store.put('controls', { ...c, state: 'requires-local-action', reason: 'codex-desktop-stop-in-app' })
               return
@@ -244,7 +276,15 @@ export class Worker {
         }
       }
       this.store.put('controls', { ...c, state: 'applied' })
-    } catch { /* Keep a durable control request for reconciliation, never fabricate approval. */ }
+    } catch (error) {
+      if (this.desktopRuntime && c.type === 'task.decision' && error?.code === 'invalid-answer') {
+        this.store.transaction(() => {
+          this.store.put('controls', { ...c, state: 'rejected', reason: 'invalid-answer' })
+          this.store.enqueue(frame('task.answer-rejected', { interaction_id: c.payload.interaction_id }, taskFields(t)))
+        }); this.flush()
+      }
+      // A transport failure does not prove whether the native runtime received a decision.
+    }
     finally { this.controlsApplying.delete(id) }
   }
   emitState(task) { this.store.enqueue(frame('task.state', { status: task.status, ...(task.native_turn_id ? { native_turn_id: String(task.native_turn_id) } : {}), ...(task.status === 'uncertain' && task.reason ? { reason: task.reason } : {}) }, taskFields(task))) }
@@ -296,6 +336,7 @@ export class Worker {
     if (!this.ready || this.stopped || this.unpairing || this.unpaired || this.revoked || this.replacing) return
     for (const [runtime, adapter] of Object.entries(this.adapters)) {
       if (this.running.has(runtime) || this.bindingChanges.has(runtime) || !this.store.get('bindings', runtime)?.ready) continue
+      if (this.desktopRuntime && this.refreshingRuntimes.has(runtime)) continue
       if (this.store.all('tasks').some((t) => t.runtime === runtime && t.status === 'uncertain')) continue
       const task = this.store.all('tasks').find((t) => t.runtime === runtime && t.status === 'accepted')
       if (!task) continue
@@ -304,7 +345,10 @@ export class Worker {
         started: (turn) => this.update(task.id, { status: 'running', native_turn_id: String(turn) }),
         interaction: (value) => this.interaction(task.id, value), resolved: (id) => this.resolveInteraction(task.id, id),
       }
-      const execution = this.codexDesktop.run(task, hooks).then(result => result ?? adapter.run(task, hooks)).then((result) => this.finish(task.id, result)).catch((e) => {
+      const execute = () => this.desktopRuntime
+        ? adapter.run({ ...task, prompt: '【Agent Hub task=' + task.id + '】\n' + task.prompt + attachmentPrompt(task) }, hooks)
+        : this.codexDesktop.run(task, hooks).then(result => result ?? adapter.run(task, hooks))
+      const execution = Promise.resolve().then(execute).then((result) => this.finish(task.id, result)).catch((e) => {
         this.update(task.id, { status: 'uncertain', reason: safeError(e) })
       }).finally(() => { this.running.delete(runtime); this.executions.delete(execution); this.schedule() })
       this.executions.add(execution)
@@ -326,8 +370,8 @@ export class Worker {
   status() {
     return { device_id: this.config.device_id, hub: this.config.hub, connected: this.ready === true, connected_at: this.connected_at || null, last_contact_at: this.last_contact_at || null, connection_error: this.connection_error || null, endpoints: this.endpoints(), pending_messages: this.store.pending().length, active_tasks: this.store.all('tasks').filter((t) => !TERMINAL.has(t.status)).map(({ id, runtime, status }) => ({ id, runtime, status })) }
   }
-  checkCommunication() {
-    if (!this.ready) return Promise.reject(fail('offline'))
+  checkCommunication({ duringHandshake = false } = {}) {
+    if (this.ws?.readyState !== WebSocket.OPEN || (!this.ready && !duringHandshake)) return Promise.reject(fail('offline'))
     const nonce = randomUUID()
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.checks.delete(nonce); reject(fail('communication-timeout')) }, 4000)
@@ -344,6 +388,11 @@ export class Worker {
     if (this.bindingChanges.has(runtime) || busy()) throw fail('runtime-has-active-tasks')
     this.bindingChanges.add(runtime)
     try {
+      if (this.desktopRuntime && this.ws?.readyState === WebSocket.OPEN) {
+        // Freeze Hub dispatch and drain earlier frames before changing the local binding.
+        this.announce()
+        await this.checkCommunication({ duringHandshake: true })
+      }
       while (this.refreshingRuntimes.has(runtime)) await sleep(10)
       if (this.stopped || busy()) throw fail('runtime-has-active-tasks')
       const before = this.store.get('bindings', runtime)
@@ -354,7 +403,11 @@ export class Worker {
       const binding = { id: runtime, session_id: result.session_id, version: changed ? (before?.version || 0) + 1 : before.version, ready: true, context_reset: changed }
       this.store.put('bindings', binding); this.runtimeErrors.delete(runtime); this.announce(); return binding
     } catch (error) { this.runtimeErrors.set(runtime, safeError(error)); throw error }
-    finally { this.bindingChanges.delete(runtime); this.schedule() }
+    finally {
+      this.bindingChanges.delete(runtime)
+      if (this.desktopRuntime) this.announce()
+      this.schedule()
+    }
   }
   async handleControl(req, res) {
     if (req.url !== '/control' || req.method !== 'POST') { res.writeHead(404); res.end(); return }

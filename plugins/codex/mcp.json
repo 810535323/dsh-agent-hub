@@ -1,0 +1,11 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "agent-hub": {
+      "type": "stdio",
+      "command": "node",
+      "cwd": "./",
+      "args": ["./launch.cjs", "mcp", "codex"]
+    }
+  }
+}

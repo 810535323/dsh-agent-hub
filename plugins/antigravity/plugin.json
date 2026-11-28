@@ -1,0 +1,7 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agent-hub-worker",
+  "displayName": "Agent Hub Worker",
+  "version": "0.4.0",
+  "description": "Connect a local Antigravity worker and a fixed session to Agent Hub."
+}

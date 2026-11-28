@@ -24,7 +24,7 @@ SHA-256：${checksum}
 2. 打开本机 DeepSeek Harness 一次。运行 powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\install-harness.ps1 -HarnessPath 本机Harness.exe路径。安装器保留主机角色、微信绑定、设备凭据和 Session。
 3. 从机打开“设置 → Agent Hub 设备”，填写主机地址、配对码、设备名称和项目目录，点击“绑定并自动连接”。私有 CA 需填写其公开证书的本机路径并向主机所有者核对指纹。只升级时不要重新配对。
 4. 检查通信和固定 Harness Session 就绪。后续任务和重启复用该会话。随 Harness 开启自动连接，退出 Harness 后停止。
-5. 需要 Codex 时由本机 Harness 通过本地 sub agent 调用。缺少调用能力时明确报告，不要伪称已调用。
+5. Harness 从机可通过本地 sub agent 调用 Codex。直接使用 Codex 或 Antigravity 从机时，按 docs/DESKTOP-WORKERS.md 安装对应的插件。
 6. 保留模型、会话、工具、凭据和旧执行账本。安装后报告角色、连接和 Session 状态。解绑在同一页面操作。
 
 English guide: README.en.md and docs/INSTALL.en.md.

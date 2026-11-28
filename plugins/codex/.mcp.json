@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "agent-hub": {
+      "command": "node",
+      "cwd": "./",
+      "args": ["./launch.cjs", "mcp", "codex"],
+      "env_vars": ["AGENT_HUB_COMPANION", "AGENT_HUB_CODEX_BIN", "CODEX_HOME"]
+    }
+  }
+}

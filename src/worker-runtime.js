@@ -8,6 +8,7 @@ import { hubUrl } from './transport.js'
 import { fail, requireText, writeConfig } from './util.js'
 import { TERMINAL } from './protocol.js'
 import { autostartRegistration, removeAutostart } from './autostart.js'
+import { hasDesktopProfile } from './runtime-kind.js'
 
 function alive(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0) throw fail('worker-owner-unverifiable')
@@ -24,14 +25,19 @@ export function workerOwner(home) {
 export function assertWorkerStopped(home) {
   if (workerOwner(home)) throw fail('worker-already-running-or-owner-unverifiable')
 }
-export function readWorkerConfig(home) {
+export function readWorkerConfig(home, runtime = 'harness', { validateWorkspace = true } = {}) {
   const config = JSON.parse(readFileSync(join(home, 'config.json'), 'utf8'))
   config.hub = hubUrl(config.hub, config.allow_insecure === true)
   for (const key of ['device_id', 'token', 'local_token']) requireText(config[key], key, 256)
-  if (!Array.isArray(config.runtimes) || !config.runtimes.length || new Set(config.runtimes).size !== config.runtimes.length || config.runtimes.some((r) => !['codex', 'harness'].includes(r))) throw fail('invalid-runtimes')
-  if (!config.runtimes.includes('harness')) throw fail('worker-profile-does-not-provide-harness')
-  config.cwd = realpathSync(config.cwd)
-  if (!statSync(config.cwd).isDirectory()) throw fail('workspace-directory-required')
+  if (runtime === 'harness') {
+    if (!Array.isArray(config.runtimes) || !config.runtimes.length || new Set(config.runtimes).size !== config.runtimes.length || config.runtimes.some((r) => !['codex', 'harness'].includes(r))) throw fail('invalid-runtimes')
+    if (config.worker_profile !== undefined || !config.runtimes.includes('harness')) throw fail('worker-profile-does-not-provide-harness')
+  } else if (!hasDesktopProfile(config, runtime) || !/^dev_[a-zA-Z0-9-]+$/.test(config.device_id) ||
+      config.database !== 'worker-' + config.device_id + '.sqlite') throw fail('worker-profile-mismatch')
+  if (validateWorkspace) {
+    config.cwd = realpathSync(config.cwd)
+    if (!statSync(config.cwd).isDirectory()) throw fail('workspace-directory-required')
+  }
   return config
 }
 
@@ -78,31 +84,21 @@ export function acquireWorker(home, kind) {
   return release
 }
 
-export async function startWorkerRuntime({ home, kind = 'cli', onCreate = () => {} }) {
+export async function startWorkerRuntime({ home, kind = 'cli', onCreate = () => {}, runtime = 'harness', adapterFactory, onUnpaired }) {
   home = resolve(home)
-  const config = readWorkerConfig(home)
+  const config = readWorkerConfig(home, runtime)
   const release = acquireWorker(home, kind)
   let worker, closing
   const close = () => closing ??= (async () => { try { await worker?.close() } finally { release() } })()
   try {
-    // Never drop an execution that the retired runtime might already have started.
-    const ledger = new DatabaseSync(join(home, config.database || 'worker.sqlite'))
-    try {
-      const hasRecords = ledger.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='records'").get()
-      if (hasRecords) {
-        const active = ledger.prepare("SELECT value FROM records WHERE bucket='tasks'").all().map((r) => JSON.parse(r.value))
-        if (active.some((t) => t.runtime && t.runtime !== 'harness' && !TERMINAL.has(t.status))) throw fail('legacy-runtime-tasks-require-review')
-      }
-    } finally { ledger.close() }
-    if (config.runtimes.length !== 1 || config.codex) {
-      const path = join(home, 'config.json')
-      if (!existsSync(join(home, 'legacy-runtime-config.json'))) writeConfig(join(home, 'legacy-runtime-config.json'), JSON.parse(readFileSync(path, 'utf8')))
-      config.runtimes = ['harness']; delete config.codex
-      writeConfig(path, config)
-    }
-    const adapters = { harness: new HarnessBridge() }
-    if (kind === 'plugin' && autostartRegistration(home)) removeAutostart(home)
-    worker = new Worker({ dbPath: join(home, config.database || 'worker.sqlite'), config, adapters, localPort: config.local_port, home, onUnpaired: () => { void close().catch(() => {}) } })
+    if (runtime === 'harness') migrateHarnessProfile(home, config)
+    else if (typeof adapterFactory !== 'function') throw fail('desktop-adapter-required')
+    const adapter = runtime === 'harness' ? new HarnessBridge() : await adapterFactory(config)
+    if (runtime === 'harness' && kind === 'plugin' && autostartRegistration(home)) removeAutostart(home)
+    worker = new Worker({
+      dbPath: join(home, config.database || 'worker.sqlite'), config, adapters: { [runtime]: adapter }, localPort: config.local_port, home,
+      onUnpaired: () => { void close().then(onUnpaired).catch(() => {}) },
+    })
     onCreate(worker)
     await worker.start()
     release.publish(worker.server.address().port, config.device_id)
@@ -111,4 +107,22 @@ export async function startWorkerRuntime({ home, kind = 'cli', onCreate = () => 
     throw error
   }
   return { worker, config, close }
+}
+
+function migrateHarnessProfile(home, config) {
+  // Never drop an execution that a legacy runtime might have started.
+  const ledger = new DatabaseSync(join(home, config.database || 'worker.sqlite'))
+  try {
+    const hasRecords = ledger.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='records'").get()
+    if (hasRecords) {
+      const active = ledger.prepare("SELECT value FROM records WHERE bucket='tasks'").all().map((r) => JSON.parse(r.value))
+      if (active.some((t) => t.runtime && t.runtime !== 'harness' && !TERMINAL.has(t.status))) throw fail('legacy-runtime-tasks-require-review')
+    }
+  } finally { ledger.close() }
+  if (config.runtimes.length !== 1 || config.codex) {
+    const path = join(home, 'config.json')
+    if (!existsSync(join(home, 'legacy-runtime-config.json'))) writeConfig(join(home, 'legacy-runtime-config.json'), JSON.parse(readFileSync(path, 'utf8')))
+    config.runtimes = ['harness']; delete config.codex
+    writeConfig(path, config)
+  }
 }

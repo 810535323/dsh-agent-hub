@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Hub 从机</title>
+<style>/* styles */</style>
+<main>
+  <header>
+    <h1>Agent Hub 从机</h1>
+    <span id="connection" class="state">正在连接本机服务</span>
+  </header>
+  <section>
+    <h2>设备与固定会话</h2>
+    <dl>
+      <dt>运行时</dt><dd id="runtime">—</dd>
+      <dt>固定会话</dt><dd id="binding">—</dd>
+      <dt>活动任务</dt><dd id="tasks">—</dd>
+    </dl>
+    <p>配对、连接检查、会话绑定和解除配对可在本机管理页操作。</p>
+    <div class="actions">
+      <button id="open" type="button" disabled>打开本机管理页</button>
+      <button id="refresh" class="secondary" type="button" disabled>刷新</button>
+    </div>
+    <p id="feedback" class="feedback" role="status" aria-live="polite" hidden></p>
+  </section>
+</main>
+<script>/* script */</script>
+</html>

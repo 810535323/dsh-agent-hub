@@ -25,6 +25,8 @@ window.__ModuleLoader__.load({ id: 'dsh-agent-hub', factory: (require) => {
     , 'legacy-runtime-tasks-require-review': '旧执行入口还有未结束的任务，请先在原机器核查，迁移不会自动重跑。',
     'worker-profile-does-not-provide-harness': '此目录属于独立 Codex Worker，请在连接设置中选择 Harness 专用数据目录。',
     'worker-not-running-or-starting': 'Worker 尚未就绪，请稍后重试。',
+    'desktop-session-not-bound': '请在该设备的 Agent Hub 管理页绑定或创建专用会话。',
+    'desktop-execution-requires-reconciliation': '上一个任务需要核查，暂停接收新任务。',
   }
   const friendly = (error) => { const code = typeof error === 'string' ? error : error?.code || error?.message || 'runtime-error'; return errors[code] || `操作未完成（${code}）` }
   const labels = { setup: '待配置', starting: '启动中', waiting_im: '等待微信插件', running: '运行中', error: '启动异常', managed: '插件托管', external: '外部 Worker', waiting_binding: '等待配对', stopped: '已停止' }
@@ -126,7 +128,7 @@ window.__ModuleLoader__.load({ id: 'dsh-agent-hub', factory: (require) => {
             h('button', { disabled: busy, onClick: () => setUnpairTarget(d.id) }, '解绑设备'),
             unpairTarget === d.id && h('div', { className: 'ah-notice' }, h('p', null, '解绑将撤销该设备的连接权限，保留会话和任务记录。未结束的任务会阻止解绑。'), h('div', { className: 'ah-row' }, h('button', { disabled: busy, onClick: () => run('device.unpair', { device_id: d.id }, '设备已解绑，旧凭据已撤销').then((result) => { if (result) setUnpairTarget(null) }) }, '确认解绑设备'), h('button', { disabled: busy, onClick: () => setUnpairTarget(null) }, '取消'))),
             !d.endpoints.length && h('p', null, '设备已配对，等待执行入口启动。'),
-            d.endpoints.map((e) => h('div', { key: e.id, className: 'ah-endpoint' }, h('div', { className: 'ah-split' }, h('span', null, 'Harness'), badge(e.ready ? '入口就绪' : '未就绪', e.ready)), h('code', null, e.session_id || '固定会话尚未创建'), e.unavailable_reason && h('p', { className: 'ah-subtle' }, friendly(e.unavailable_reason)))))))),
+            d.endpoints.map((e) => h('div', { key: e.id, className: 'ah-endpoint' }, h('div', { className: 'ah-split' }, h('span', null, { harness: 'Harness', codex: 'Codex', antigravity: 'Antigravity' }[e.runtime] || e.runtime), badge(e.ready ? '入口就绪' : '未就绪', e.ready)), h('code', null, e.session_id || '固定会话尚未创建'), e.unavailable_reason && h('p', { className: 'ah-subtle' }, friendly(e.unavailable_reason)))))))),
       role === 'harness' && h('div', { className: 'ah-grid' },
         h('div', { className: 'ah-card' }, h('h2', null, data.worker?.paired ? '设备配对信息' : '绑定主机'),
           data.worker?.paired && h('div', null, badge('已配对', true), h('p', null, h('code', null, data.worker.config.device_id)), h('p', null, data.worker.config.hub), h('p', { className: 'ah-subtle' }, '工作目录：', data.worker.config.cwd), h('label', { className: 'ah-check' }, h('input', { type: 'checkbox', checked: replace, onChange: (e) => setReplace(e.target.checked) }), '重新配对到主机')),

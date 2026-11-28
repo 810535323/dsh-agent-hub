@@ -1,5 +1,6 @@
 import { fail, now, requireText } from './util.js'
 import { TERMINAL, resultOnly } from './protocol.js'
+import { deviceRuntime } from './runtime-kind.js'
 
 const CONTINUE = /继续|续写|接着|接续|上次|之前|原来|已有|先前|未完成|正在|在执行|运行中|\b(resume|continue|previous|existing)\b/i
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/
@@ -38,11 +39,11 @@ export function codexPrompt(request, call) {
 // Chooses calls on the Hub; actual Codex discovery/execution stays inside worker Harness.
 export class CodexRouting {
   constructor(hub) { this.hub = hub }
-  endpoint(masterId, id) {
+  endpoint(masterId, id, harnessOnly = false) {
     const endpoint = this.hub.store.get('endpoints', id)
     const device = endpoint && this.hub.store.get('devices', endpoint.device_id)
     if (!device || device.revoked_at || device.master_id !== masterId) throw fail('unknown-endpoint')
-    if (endpoint.runtime !== 'harness') throw fail('harness-only-use-local-subagent')
+    if (endpoint.runtime !== deviceRuntime(device) || harnessOnly && endpoint.runtime !== 'harness') throw fail('harness-only-use-local-subagent')
     return endpoint
   }
   reference(masterId, endpointId, id, visited = new Set()) {
@@ -59,8 +60,8 @@ export class CodexRouting {
       if (!task || task.master_id !== masterId || endpoint_id && task.endpoint_id !== endpoint_id) throw fail('unknown-task')
     }
     requireText(query || task_id || 'context', 'query', 4096)
-    return this.hub.store.all('tasks').filter(t => t.master_id === masterId && (!endpoint_id || t.endpoint_id === endpoint_id) && (!task_id || t.id === task_id) && (!session_id || t.codex_call?.session_id === session_id || t.result?.codex_session?.session_id === session_id) && (!active_only || !TERMINAL.has(t.status)) && (!project_path || !t.codex_call?.project_path || pathKey(t.codex_call.project_path) === pathKey(project_path))).map(t => ({
-      id: t.id, device_id: t.device_id, endpoint_id: t.endpoint_id, status: t.status, codex_mode: t.codex_call?.mode || null, created_at: t.created_at,
+    return this.hub.store.all('tasks').filter(t => t.master_id === masterId && (!endpoint_id || t.endpoint_id === endpoint_id) && (!task_id || t.id === task_id) && (!session_id || t.session_id === session_id || t.codex_call?.session_id === session_id || t.result?.codex_session?.session_id === session_id) && (!active_only || !TERMINAL.has(t.status)) && (!project_path || !t.codex_call?.project_path || pathKey(t.codex_call.project_path) === pathKey(project_path))).map(t => ({
+      id: t.id, device_id: t.device_id, endpoint_id: t.endpoint_id, runtime: t.runtime, session_id: t.session_id, status: t.status, codex_mode: t.codex_call?.mode || null, created_at: t.created_at,
       request_excerpt: String(t.request_prompt || t.prompt || '').slice(0, 240), codex_session: t.result?.codex_session || null,
       relevance: task_id || session_id || query.includes(t.id) ? 100 : relevance(query, t.request_prompt || t.prompt || ''),
     })).filter(t => task_id || session_id || !query || t.relevance > 0).sort((a, b) => b.relevance - a.relevance || String(b.created_at || '').localeCompare(String(a.created_at || ''))).slice(0, Math.min(20, Math.max(1, Number(limit) || 10)))
@@ -70,7 +71,7 @@ export class CodexRouting {
     if (input.codex === undefined && !/codex/i.test(input.prompt)) return this.hub.dispatchTask(masterId, input)
     let options = input.codex ?? {}
     if (!options || typeof options !== 'object' || Array.isArray(options) || !modes.has(options.mode || 'auto')) throw fail('invalid-codex-call')
-    const endpoint = this.endpoint(masterId, input.endpoint_id)
+    const endpoint = this.endpoint(masterId, input.endpoint_id, true)
     let mode = options.mode || 'auto'
     if (options.session_id !== undefined && (typeof options.session_id !== 'string' || !SESSION_ID.test(options.session_id))) throw fail('invalid-codex-session-id')
     if (options.project_path !== undefined && (!absolutePath(options.project_path) || options.project_path.length > 2000)) throw fail('absolute-project-path-required')

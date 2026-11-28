@@ -2,6 +2,8 @@
 
 [简体中文](CODEX.md) | English
 
+This guide covers Codex calls made by Harness. See [desktop worker installation](DESKTOP-WORKERS.en.md) to connect Codex directly as a worker.
+
 The target device's Harness plugin coordinates Codex. Upgrade the Hub and worker plugins to use Windows desktop continuation. Existing pairings remain valid.
 
 - When an interactive ChatGPT/Codex desktop window is running in the same Windows login session, the worker resolves the native thread through the local Codex index and continues in the window using UI Automation. This requires PowerShell 7, a visible window, supported Chinese or English controls, and a unique project and thread title in the sidebar. Before sending, the worker verifies the exact thread ID using the default Ctrl+Alt+L Copy chat deep link shortcut, then restores the clipboard. Handle Codex approvals in the desktop app.

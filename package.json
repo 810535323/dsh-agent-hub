@@ -2,7 +2,7 @@
   "name": "dsh-agent-hub",
   "version": "0.4.0",
   "type": "module",
-  "description": "微信主控与多设备 Harness 固定会话任务插件 | WeChat orchestration and persistent-session tasks for DeepSeek Harness",
+  "description": "微信主控与 Harness、Codex、Antigravity 固定会话任务 | WeChat orchestration for Harness, Codex and Antigravity",
   "main": "src/plugin.js",
   "exports": {
     ".": "./src/plugin.js",
@@ -12,7 +12,8 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "agent-hub": "bin/agent-hub.js"
+    "agent-hub": "bin/agent-hub.js",
+    "agent-hub-companion": "bin/agent-hub-companion.js"
   },
   "scripts": {
     "test": "node --test --test-concurrency=1 test/*.test.js",
@@ -48,6 +49,7 @@
     "src",
     "bin",
     "assets",
+    "plugins",
     "deployment.json",
     "distribution.json",
     "cordis.patch.yml",

@@ -2,7 +2,7 @@
 
 简体中文 | [English](README.en.md)
 
-微信主控与多设备固定会话任务插件。主 Agent 派发任务，各设备的 DeepSeek Harness 在固定 Session 中执行；结果持久保存，先由主机 AI 总结，再由插件统一推送一次微信。
+微信主控与多设备固定会话任务插件。DSH 负责主控，也可以作为从机。Codex 和 Antigravity 分别通过从机插件在绑定的原生会话中执行任务。结果持久保存，经主机 AI 总结后统一推送微信。
 
 ```mermaid
 flowchart LR
@@ -12,14 +12,16 @@ flowchart LR
   HUB <-->|从机主动连接 WSS| WORKER[从机 Harness 插件]
   WORKER <--> SESSION[固定 Harness Session]
   SESSION --> SUB[本地 sub agent：按需调用 Codex]
+  HUB <-->|WSS| CODEX[Codex 从机 · 固定 Thread]
+  HUB <-->|WSS| AGY[Antigravity 从机 · 固定 ACP 会话]
 ```
 
 - 一个 Harness 插件，提供主机、从机两种角色；随 Harness 开启和退出。
 - 设置页面生成配对码、查看设备、检查通信、绑定 Session 和解绑。
 - 同一会话串行、不同设备并行；断线后对账，持久回执确认后才停止重传。
 - 执行结果、主机 AI 总结和微信投递分别保存；主会话忙碌时持久排队，空闲后总结并推送。
-- 从机保留自己的模型、凭据和权限；需要 Codex 时由对应机器的 Harness 通过 sub agent 调用。
-- Codex 默认独立单任务并保存对话；继续旧任务时先搜索相关任务和原生会话，忙碌不重复派发，唯一空闲才续写。
+- 从机保留自己的模型、凭据和权限。Codex 和 Antigravity 插件各管理一个固定会话，适用于没有安装 DSH 的从机。[桌面从机架构及安装](docs/DESKTOP-WORKERS.md)
+- 选择 Harness 从机时，仍可由该机器的 Harness 调用本机 Codex 子 Agent，并按任务需要检索历史会话。
 
 ## 快速开始
 

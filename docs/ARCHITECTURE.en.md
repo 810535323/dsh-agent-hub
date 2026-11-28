@@ -2,7 +2,7 @@
 
 [简体中文](ARCHITECTURE.md)
 
-WeChat ↔ DSH-IM ↔ main Harness Agent ↔ Hub ↔ outbound WSS ↔ worker Harness plugin ↔ persistent Session → optional local sub agent, including Codex. Results are first queued durably. Once the main Session is idle, the main AI summarizes them and the plugin sends one consolidated WeChat report.
+WeChat reaches the main Harness Agent through DSH-IM. The Hub dispatches through each worker's outbound WSS connection. Harness workers use a fixed Session and can call local subagents. Codex and Antigravity workers use their fixed native conversations. Results queue durably until the idle main Agent summarizes them for a single WeChat report. See [desktop worker pairing and execution](DESKTOP-WORKERS.en.md).
 
 ## Execution and recovery
 
@@ -22,7 +22,7 @@ The plugin no longer enqueues a second result reminder. Failed or empty summarie
 
 ## Permissions and privacy
 
-Workers retain local permission policies. Approval and question requests are correlated to the exact task, request and expiry. Only actual human decisions or observed human replies are forwarded; the main Agent cannot approve on the user's behalf. The Hub does not manage standalone Codex processes, credentials or Threads.
+Workers retain local permission policies. Approval and question requests are correlated to the exact task, request and expiry. Workers accept the recorded human decision or observed human reply. Native processes and credentials remain on their worker devices.
 
 Results can include the task's final answer, execution status, verification summary, exit codes, device-local artifact references, and explicitly requested [task attachments](V2.md#文件传输). Credentials, reasoning, full conversation histories and raw tool output stay on the execution device. Users and local Agents control what they include in prompts and final answers.
 

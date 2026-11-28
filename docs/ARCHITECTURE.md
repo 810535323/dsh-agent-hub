@@ -2,7 +2,7 @@
 
 [English](ARCHITECTURE.en.md)
 
-微信 ↔ DSH-IM ↔ 主 Harness Agent ↔ Hub ↔ WSS ↔ 从机 Harness 插件 ↔ 固定 Session → 本地 sub agent（按需调用 Codex）。从机结果抵达 Hub 后先持久排队；主机 AI 在空闲时总结，插件只投递一次最终总结到绑定微信。
+微信经 DSH-IM 进入主 Harness 会话，Hub 通过 WSS 向从机派发任务。Harness 从机使用固定 Session，可调用本机子 Agent。Codex 和 Antigravity 从机各自使用已绑定的原生会话。结果先持久排队，主机 AI 在空闲时总结，再投递一次到绑定微信。桌面从机的配对和执行边界见[专门说明](DESKTOP-WORKERS.md)。
 
 每台设备只有一个 Harness 执行入口和固定 Session。同一会话串行执行，不同设备并行。Session 只有明确不存在才重建；暂时不可访问、认证和运行时故障不会创建替代会话。
 

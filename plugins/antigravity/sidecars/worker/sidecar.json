@@ -1,0 +1,7 @@
+{
+  "display_name": "Agent Hub Worker",
+  "description": "Run the local Antigravity worker while Antigravity is open.",
+  "command": "node",
+  "args": ["../../launch.cjs", "serve", "antigravity"],
+  "restart_policy": "always"
+}

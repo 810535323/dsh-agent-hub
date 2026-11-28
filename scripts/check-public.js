@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 
 export const publicEntries = [
-  'src', 'bin', 'scripts', 'test', 'docs', 'assets', '.github',
+  'src', 'bin', 'scripts', 'test', 'docs', 'assets', 'plugins', '.github',
   '.gitignore', '.gitattributes', '.editorconfig', 'package.json', 'pnpm-lock.yaml',
   'cordis.patch.yml', 'deployment.json', 'deployment.example.json', 'distribution.json',
   'README.md', 'README.en.md', 'CONTRIBUTING.md', 'SECURITY.md', 'LICENSE',

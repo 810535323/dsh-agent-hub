@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Hub 从机</title>
+<style>/* styles */</style>
+<main>
+  <header>
+    <h1>Agent Hub 从机</h1>
+    <span id="connection" class="state">正在连接本机服务</span>
+  </header>
+  <p id="feedback" class="feedback" role="status" aria-live="polite" hidden></p>
+
+  <section id="configuration" hidden>
+    <h2>配对从机</h2>
+    <form id="pair-form">
+      <label>主控 HTTPS 地址<input name="hub" type="url" placeholder="https://hub.example.com" required maxlength="4096"></label>
+      <label>配对码<input name="code" type="password" required maxlength="1024" autocomplete="off"></label>
+      <label>项目目录<input name="cwd" required maxlength="4096" spellcheck="false"></label>
+      <label>设备名称（选填）<input name="name" maxlength="256"></label>
+      <details>
+        <summary>自建 CA 证书</summary>
+        <label>PEM 证书<textarea name="ca_pem" spellcheck="false" maxlength="65536" rows="4"></textarea></label>
+      </details>
+      <div class="actions"><button type="submit">配对</button></div>
+    </form>
+  </section>
+
+  <section id="device" hidden>
+    <h2>设备连接</h2>
+    <dl>
+      <dt>主控</dt><dd id="hub">—</dd>
+      <dt>设备</dt><dd id="device-id">—</dd>
+      <dt>项目目录</dt><dd id="directory">—</dd>
+      <dt>活动任务</dt><dd id="tasks">0</dd>
+    </dl>
+    <div class="actions">
+      <button id="check" class="secondary" type="button">检查连接</button>
+      <button id="unpair" class="danger" type="button">解除配对</button>
+    </div>
+  </section>
+
+  <section id="binding" hidden>
+    <h2>固定会话</h2>
+    <dl><dt>会话 ID</dt><dd id="session-id">—</dd><dt>状态</dt><dd id="session-state">—</dd></dl>
+    <form id="bind-form">
+      <label>已有会话 ID<input name="session_id" required maxlength="256" spellcheck="false"></label>
+      <div class="actions">
+        <button type="submit">绑定已有会话</button>
+        <button id="create" class="secondary" type="button">新建并绑定</button>
+      </div>
+    </form>
+  </section>
+</main>
+<script>/* script */</script>
+</html>

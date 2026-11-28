@@ -6,9 +6,10 @@ import { acquireWorker, workerOwner } from './worker-runtime.js'
 import { Store } from './store.js'
 import { TERMINAL } from './protocol.js'
 import { requestUnpair, finishUnpair } from './unpair.js'
-import { hubUrl, clientTLS, postJson } from './transport.js'
+import { hubUrl, clientTLS, getJson, postJson } from './transport.js'
 import { fail, secret, writeConfig, requireText, sleep } from './util.js'
 import { distribution } from './installation.js'
+import { DESKTOP_PROFILE, isDesktopRuntime } from './runtime-kind.js'
 
 export const packageRoot = resolve(import.meta.dirname, '..')
 export function deploymentDefaults() {
@@ -40,16 +41,22 @@ export async function pairWorker(home, input) {
   const release = acquireWorker(home, 'pair')
   try { return await pairStoppedWorker(home, input) } finally { release() }
 }
-async function pairStoppedWorker(home, input) {
+export async function pairDesktopWorker(home, runtime, input) {
+  if (!isDesktopRuntime(runtime)) throw fail('unsupported-worker-profile')
+  const release = acquireWorker(home, 'pair')
+  try { return await pairStoppedWorker(home, { ...input, replace: false }, runtime) } finally { release() }
+}
+
+async function pairStoppedWorker(home, input, runtime = 'harness') {
   const path = join(home, 'config.json')
   if (existsSync(path) && input.replace !== true) throw fail('already-paired-use-replace-explicitly')
   const hub = hubUrl(input.hub, input.allow_insecure === true)
   requireText(input.code, 'pair-code', 128)
   const cwd = realpathSync(resolve(input.cwd))
   if (!statSync(cwd).isDirectory()) throw fail('workspace-directory-required')
-  const runtimes = ['harness']
-  if (!Array.isArray(runtimes) || !runtimes.length || new Set(runtimes).size !== runtimes.length || runtimes.some((r) => !['codex', 'harness'].includes(r))) throw fail('invalid-runtimes')
-  if (runtimes.some((r) => !distribution().runtimes.includes(r))) throw fail('runtime-not-supported-by-this-package')
+  const desktop = isDesktopRuntime(runtime)
+  const runtimes = [runtime]
+  if (!desktop && !distribution().runtimes.includes(runtime)) throw fail('runtime-not-supported-by-this-package')
   const port = input.local_port ?? 0
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw fail('invalid-local-port')
   const defaults = deploymentDefaults()
@@ -57,12 +64,20 @@ async function pairStoppedWorker(home, input) {
     : input.ca_file ? clientTLS(input).ca
       : defaults.hub === hub && defaults.caFile ? readFileSync(join(packageRoot, defaults.caFile)) : null
   if (ca) { try { new X509Certificate(ca) } catch { throw fail('invalid-certificate') } }
-  const response = await postJson(hub + '/v2/enroll', { code: input.code.trim(), name: input.name || hostname() }, ca ? { ca } : {})
+  const tls = ca ? { ca } : {}
+  const profile = desktop ? { worker_profile: DESKTOP_PROFILE, runtime } : {}
+  if (desktop) {
+    const health = await getJson(hub + '/health', tls)
+    if (health.status !== 200 || health.body?.desktop_worker_profile !== DESKTOP_PROFILE ||
+        !Array.isArray(health.body.desktop_runtimes) || !health.body.desktop_runtimes.includes(runtime)) throw fail('hub-does-not-support-desktop-workers')
+  }
+  const response = await postJson(hub + '/v2/enroll', { code: input.code.trim(), name: input.name || hostname(), ...profile }, tls)
   if (response.status !== 200 || !response.body.ok) throw fail(response.body.error || 'pair-failed')
+  if (desktop && (response.body.worker_profile !== DESKTOP_PROFILE || response.body.runtime !== runtime)) throw fail('worker-profile-mismatch')
   const { device_id, token } = response.body
   requireText(device_id, 'device-id', 256); requireText(token, 'device-token', 256)
   if (!/^dev_[a-zA-Z0-9-]+$/.test(device_id)) throw fail('invalid-device-id')
-  const config = { hub, device_id, token, name: input.name || hostname(), local_token: secret(), cwd, runtimes, database: 'worker-' + device_id + '.sqlite', local_port: port }
+  const config = { hub, device_id, token, name: input.name || hostname(), local_token: secret(), cwd, runtimes, database: 'worker-' + device_id + '.sqlite', local_port: port, ...profile }
   if (input.allow_insecure === true) config.allow_insecure = true
   mkdirSync(home, { recursive: true, mode: 0o700 })
   if (ca) { config.ca_file = join(home, 'hub-ca-' + device_id + '.pem'); writeFileSync(config.ca_file, ca, { mode: 0o600 }) }

@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fail } from './util.js'
+import { isDesktopRuntime } from './runtime-kind.js'
 
 export function distribution(root = resolve(import.meta.dirname, '..')) {
   const path = join(root, 'distribution.json')
@@ -30,4 +31,9 @@ export function workerHome(kind, { userHome = homedir(), env = process.env } = {
     if (config.runtimes?.includes('harness')) return resolve(legacy)
   } catch {}
   return resolve(target)
+}
+
+export function desktopWorkerHome(runtime, { userHome = homedir() } = {}) {
+  if (!isDesktopRuntime(runtime)) throw fail('unsupported-worker-profile')
+  return join(userHome, '.dsh', 'agent-hub-desktop', runtime)
 }

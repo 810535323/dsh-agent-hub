@@ -2,6 +2,8 @@
 
 简体中文 | [English](CODEX.en.md)
 
+本文只适用于由 Harness 调用本机 Codex 的场景。直接把 Codex 装成从机，请看[桌面从机安装](DESKTOP-WORKERS.md)。
+
 目标设备的 Harness 插件负责调度 Codex。启用 Windows 桌面续写需要同步升级主机和从机插件，原有配对继续有效。
 
 - Windows 上同一登录会话内有可用的 ChatGPT/Codex 桌面窗口时，从机用本机 Codex 索引找会话，再用 UI Automation 续写。需要 PowerShell 7、可见窗口、受支持的中英文控件，以及左栏中唯一匹配的项目和会话标题。发送前使用默认的 Ctrl+Alt+L 快捷键复制会话链接，核对精确的原生编号，然后恢复剪贴板。Codex 审批在桌面端处理。

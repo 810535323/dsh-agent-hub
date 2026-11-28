@@ -11,6 +11,7 @@ import { isLoopback } from './transport.js'
 import { serveRelease } from './releases.js'
 import { ensureTaskNotice } from './reports.js'
 import { CodexRouting } from './codex-routing.js'
+import { DESKTOP_PROFILE, DESKTOP_RUNTIMES, deviceRuntime, isDesktopRuntime } from './runtime-kind.js'
 import {
   ATTACHMENTS, ATTACHMENT_DATA, CHUNK_TYPE, AttachmentReceiver, attachmentCapabilities, peerCapabilities,
   attachmentBytes, attachmentError, peerAttachmentError, publishBundle, readAttachmentSources, readPublishedBundle, sendAttachmentMessage,
@@ -72,21 +73,24 @@ export class Hub {
     this.store.transaction(() => { this.store.put('pairs', record); this.store.put('pair_history', record) })
     return { code, expires_in: 300, created_at: record.created_at, pair_id: record.public_id }
   }
-  enroll({ code, name }) {
+  enroll({ code, name, worker_profile, runtime }) {
     requireText(code, 'code', 128); requireText(name, 'name', 100)
+    const desktop = worker_profile === DESKTOP_PROFILE && isDesktopRuntime(runtime)
+    if (!desktop && (worker_profile !== undefined || runtime !== undefined && runtime !== 'harness')) throw fail('unsupported-worker-profile')
     const pair = this.store.get('pairs', digest(code))
     if (!pair || pair.expires_at < Date.now()) throw fail('invalid-pair-code')
     const id = 'dev_' + randomUUID(); const token = secret()
+    const profile = desktop ? { worker_profile, runtime } : {}
     this.store.transaction(() => {
-      this.store.put('devices', { id, name, token_hash: digest(token), master_id: pair.master_id, created_at: now() })
+      this.store.put('devices', { id, name, token_hash: digest(token), master_id: pair.master_id, created_at: now(), ...profile })
       this.store.put('pair_history', { ...pair, used_at: now() })
       this.store.remove('pairs', pair.id)
     })
-    return { device_id: id, token }
+    return { device_id: id, token, ...profile }
   }
   listDevices(masterId) {
     return this.store.all('devices').filter((d) => !d.revoked_at && (!masterId || d.master_id === masterId)).map(({ token_hash, ...d }) => ({
-      ...d, last_seen_at: this.connections.get(d.id)?.lastSeen ? new Date(this.connections.get(d.id).lastSeen).toISOString() : d.last_seen_at || null, online: this.isOnline(d.id), endpoints: this.store.all('endpoints').filter((e) => e.device_id === d.id && e.runtime === 'harness').map((e) => ({ ...e, ready: this.isOnline(d.id) && e.ready })),
+      ...d, last_seen_at: this.connections.get(d.id)?.lastSeen ? new Date(this.connections.get(d.id).lastSeen).toISOString() : d.last_seen_at || null, online: this.isOnline(d.id), endpoints: this.store.all('endpoints').filter((e) => e.device_id === d.id && e.runtime === deviceRuntime(d)).map((e) => ({ ...e, ready: this.isOnline(d.id) && e.ready })),
     }))
   }
   unpairDevice(masterId, deviceId) {
@@ -107,13 +111,21 @@ export class Hub {
     return receipt
   }
   isOnline(id) { const c = this.connections.get(id); return !!c && c.ready && c.ws.readyState === WebSocket.OPEN && Date.now() - c.lastSeen < 45000 }
-  dispatch(masterId, input) { return this.codex.dispatch(masterId, input) }
+  dispatch(masterId, input) {
+    const endpoint = this.store.get('endpoints', input.endpoint_id)
+    const device = endpoint && this.store.get('devices', endpoint.device_id)
+    if (device && device.master_id === masterId && !device.revoked_at && isDesktopRuntime(deviceRuntime(device))) {
+      if (input.codex !== undefined) throw fail('desktop-runtime-uses-fixed-session')
+      return this.dispatchTask(masterId, input)
+    }
+    return this.codex.dispatch(masterId, input)
+  }
   dispatchTask(masterId, { endpoint_id, prompt, attachments = [], return_attachments = false }, { metadata = {}, onPersist, inheritAttachments } = {}) {
     requireText(prompt, 'prompt', 65536)
     const endpoint = this.store.get('endpoints', endpoint_id)
     const device = endpoint && this.store.get('devices', endpoint.device_id)
     if (!device || device.revoked_at || device.master_id !== masterId) throw fail('unknown-endpoint')
-    if (endpoint.runtime !== 'harness') throw fail('harness-only-use-local-subagent')
+    if (endpoint.runtime !== deviceRuntime(device)) throw fail('harness-only-use-local-subagent')
     if (!this.isOnline(device.id) || !endpoint.ready) throw fail('offline')
     if (!Array.isArray(attachments) || typeof return_attachments !== 'boolean') throw fail('attachment-manifest')
     const connection = this.connections.get(device.id)
@@ -213,21 +225,25 @@ export class Hub {
     c.lastSeen = Date.now()
     if (m.type === 'hello') {
       if (!Array.isArray(m.payload.endpoints) || m.payload.endpoints.length > 2) throw fail('invalid-endpoints')
+      const allowedRuntime = deviceRuntime(c.device)
+      const desktop = isDesktopRuntime(allowedRuntime)
+      if (desktop && (m.payload.worker_profile !== DESKTOP_PROFILE || m.payload.endpoints.length !== 1 || m.payload.endpoints[0]?.runtime !== allowedRuntime)) throw fail('worker-profile-mismatch')
+      if (!desktop && m.payload.worker_profile !== undefined) throw fail('worker-profile-mismatch')
       c.capabilities = peerCapabilities(m.payload, PROTOCOL_VERSION)
       this.store.transaction(() => {
         const device = this.store.get('devices', c.device.id)
         this.store.put('devices', { ...device, capabilities: c.capabilities, protocol_version: m.payload.protocol_version === PROTOCOL_VERSION ? PROTOCOL_VERSION : null })
         for (const old of this.store.all('endpoints').filter((e) => e.device_id === c.device.id)) this.store.put('endpoints', { ...old, ready: false })
         for (const e of m.payload.endpoints) {
-          if (!['codex', 'harness'].includes(e.runtime) || !Number.isSafeInteger(e.binding_version) || e.binding_version < 1) throw fail('invalid-endpoint')
+          if (!['codex', 'harness', ...(desktop ? ['antigravity'] : [])].includes(e.runtime) || !Number.isSafeInteger(e.binding_version) || e.binding_version < 1) throw fail('invalid-endpoint')
           if (e.ready === true) requireText(e.session_id, 'session', 256)
           const id = c.device.id + ':' + e.runtime
           const previous = this.store.get('endpoints', id)
           if (previous && (e.binding_version < previous.binding_version || (e.binding_version === previous.binding_version && previous.session_id && previous.session_id !== e.session_id))) throw fail('stale-binding')
-          this.store.put('endpoints', { id, device_id: c.device.id, runtime: e.runtime, session_id: e.session_id || null, binding_version: e.binding_version, ready: e.runtime === 'harness' && e.ready === true, context_reset: e.context_reset === true, unavailable_reason: e.runtime !== 'harness' ? 'harness-only-use-local-subagent' : typeof e.unavailable_reason === 'string' && /^[a-zA-Z0-9_/-]{1,100}$/.test(e.unavailable_reason) ? e.unavailable_reason : null })
+          this.store.put('endpoints', { id, device_id: c.device.id, runtime: e.runtime, session_id: e.session_id || null, binding_version: e.binding_version, ready: e.runtime === allowedRuntime && e.ready === true, context_reset: e.context_reset === true, unavailable_reason: e.runtime !== allowedRuntime ? 'harness-only-use-local-subagent' : typeof e.unavailable_reason === 'string' && /^[a-zA-Z0-9_/-]{1,100}$/.test(e.unavailable_reason) ? e.unavailable_reason : null })
         }
       })
-      c.ready = true; c.ws.send(JSON.stringify(frame('hello.ready', { protocol_version: PROTOCOL_VERSION, capabilities: this.capabilities })))
+      c.ready = true; c.ws.send(JSON.stringify(frame('hello.ready', { protocol_version: PROTOCOL_VERSION, capabilities: this.capabilities, ...(desktop ? { worker_profile: DESKTOP_PROFILE, runtime: allowedRuntime } : {}) })))
       // A task dispatch never waits in the Hub for an offline device to reconnect.
       for (const pending of this.store.pending().filter((p) => p.type === 'task.dispatch')) {
         const t = this.store.get('tasks', pending.task_id)
@@ -253,7 +269,7 @@ export class Hub {
     }
     if (m.type === 'ack') {
       const acknowledged = this.store.acknowledge(m, pending => {
-        if (pending.type === 'task.decision') {
+        if (pending.type === 'task.decision' && !isDesktopRuntime(task.runtime)) {
           const interaction = this.store.get('interactions', pending.payload.interaction_id)
           if (interaction) this.store.put('interactions', { ...interaction, resolved: true, decision_pending: false })
         }
@@ -308,8 +324,15 @@ export class Hub {
         }
       } else if (m.type === 'task.interaction-resolved') {
         const id = task.id + ':' + m.payload.interaction_id; const i = this.store.get('interactions', id)
-        if (i) this.store.put('interactions', { ...i, resolved: true })
+        if (i) this.store.put('interactions', { ...i, resolved: true, decision_pending: false })
         if (!TERMINAL.has(task.status)) this.store.put('tasks', { ...task, status: 'running' })
+      } else if (m.type === 'task.answer-rejected' && isDesktopRuntime(task.runtime)) {
+        const i = this.store.get('interactions', m.payload.interaction_id)
+        if (i?.task_id === task.id && i.kind === 'question' && i.decision_pending && !i.resolved && !TERMINAL.has(task.status)) {
+          this.store.put('interactions', { ...i, decision: null, decision_pending: false })
+          const id = 'interaction:' + i.id + ':' + m.message_id
+          this.store.put('mailbox', { id, interaction_id: i.id, task_id: task.id, master_id: task.master_id, state: 'pending', reason: 'invalid-answer', created_at: now() })
+        }
       } else throw fail('unknown-message')
       this.store.received(m, ack)
     })
@@ -342,14 +365,14 @@ export class Hub {
     for (const m of this.store.pending()) {
       const task = this.store.get('tasks', m.task_id)
       if (task?.device_id !== c.device.id) continue
-      if (m.type === 'task.dispatch' && (task.runtime !== 'harness' || task.connection_lost || task.status !== 'dispatched')) continue
+      if (m.type === 'task.dispatch' && (task.runtime !== deviceRuntime(c.device) || task.connection_lost || task.status !== 'dispatched')) continue
       if (c.ws.bufferedAmount > MAX_WIRE_FRAME) break
       sendAttachmentMessage(value => c.ws.send(JSON.stringify(value)), m, this.attachmentDir, 'inputs', this.capabilities.filter(capability => c.capabilities?.includes(capability)))
     }
   }
   async handleHttp(req, res) {
     const u = new URL(req.url, 'http://localhost')
-    if (req.method === 'GET' && u.pathname === '/health') return reply(res, 200, { ok: true, protocol: VERSION, protocol_version: PROTOCOL_VERSION, version: 'latest', runtime: 'harness' })
+    if (req.method === 'GET' && u.pathname === '/health') return reply(res, 200, { ok: true, protocol: VERSION, protocol_version: PROTOCOL_VERSION, version: 'latest', runtime: 'harness', desktop_worker_profile: DESKTOP_PROFILE, desktop_runtimes: DESKTOP_RUNTIMES })
     if (this.releaseDir && await serveRelease(req, res, this.releaseDir)) return
     if (!this.allowInsecure && !req.socket.encrypted && !isLoopback(req.socket.remoteAddress)) return reply(res, 403, { ok: false, error: 'https-required' })
     if (req.method === 'POST' && u.pathname === '/v2/enroll') return reply(res, 200, { ok: true, ...this.enroll(await body(req)) })

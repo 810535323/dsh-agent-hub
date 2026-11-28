@@ -1,10 +1,10 @@
 # Agent Hub for DeepSeek Harness
 
-Codex calls default to independent tasks in saved conversations. Continuing previous or ongoing work first searches related tasks and native sessions, avoiding duplicate execution. See [Codex routing and session continuation](docs/CODEX.en.md) ([中文](docs/CODEX.md)).
+DSH can run as the WeChat hub or as a worker. Codex and Antigravity have dedicated worker plugins that run tasks in a fixed native conversation. See [desktop worker architecture and installation](docs/DESKTOP-WORKERS.en.md).
 
 [简体中文](README.md) | English
 
-WeChat orchestration and persistent-session tasks across multiple devices. A main Agent dispatches work to each device's DeepSeek Harness Session. Results are stored durably; the main AI summarizes them first, and the plugin sends one consolidated report to WeChat.
+The main Agent dispatches work to a fixed session on the selected device. The Hub saves results durably and sends one WeChat report after the main Agent summarizes them.
 
 ```mermaid
 flowchart LR
@@ -14,13 +14,15 @@ flowchart LR
   HUB <-->|Outbound WSS| WORKER[Worker Harness plugin]
   WORKER <--> SESSION[Persistent Harness Session]
   SESSION --> SUB[Local sub agent, optionally Codex]
+  HUB <-->|WSS| CODEX[Codex worker · fixed Thread]
+  HUB <-->|WSS| AGY[Antigravity worker · fixed ACP session]
 ```
 
 - One Harness plugin with Hub and worker roles; starts and stops with Harness.
 - Settings page for pairing codes, device status, communication checks, Session binding and unpairing.
 - Serial execution per Session and concurrent execution across devices, with durable receipts and reconnect reconciliation.
 - Separate records for result receipt, main-AI summarization and WeChat delivery; results wait durably while the main Session is busy.
-- Device-local models, credentials and permissions. Optional Codex work is delegated by that device's Harness through a local sub agent.
+- Models, credentials and permissions are local to each worker. A Harness worker can optionally [delegate to local Codex](docs/CODEX.en.md).
 
 ## Quick start
 
