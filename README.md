@@ -21,23 +21,16 @@ flowchart LR
 - 执行结果、主机 AI 总结和微信投递分别保存；主会话忙碌时持久排队，空闲后总结并推送。
 - 从机保留自己的模型、凭据和权限。Codex 和 Antigravity 插件各管理一个固定会话，适用于没有安装 DSH 的从机。[桌面从机架构及安装](docs/DESKTOP-WORKERS.md)
 
-## 快速开始
+## 按角色安装
 
-首个验证组合为 **Windows、Harness 0.2.1-rc.2 desktop profile、Node 24.21.0**。需要 Harness 内置 Node 24+、原生 Session/工具/审批接口；主机还需安装并启用 DSH-IM 的微信会话同步。其他 Harness 版本需先验证接口兼容性。
+| 目标 | 前置条件 | 安装入口 |
+| --- | --- | --- |
+| **DSH 主机** | DeepSeek Harness 内置 Node 24+，已启用 DSH-IM 微信会话同步 | 在 DSH「设置 → 插件」安装或升级，然后进「Agent Hub 设备」选主机并绑定微信。[主机安装与升级](docs/INSTALL.md) |
+| **DSH 从机** | DeepSeek Harness 内置 Node 24+，主机地址和配对码 | 安装同一个 DSH 插件，在「Agent Hub 设备」选从机并配对。[DSH 从机安装](docs/INSTALL.md) |
+| **Codex 从机** | Node 24+，已登录的本机 Codex | Windows 解压 `agent-hub-codex.zip`，双击 `install-codex.cmd`。安装器会验证插件并打开本机管理页。[Windows 指南](docs/DESKTOP-WORKERS.md) |
+| **Antigravity 从机** | Node 24+，支持 ACP 的 `agy` | 安装 Antigravity 插件并启用 Sidecar。[Antigravity 安装](docs/DESKTOP-WORKERS.md#antigravity-从机) |
 
-在安装了 `dsh` CLI 的机器上，可用原生插件管理器安装公开仓库：
-
-```sh
-dsh plugin --profile desktop add github:810535323/dsh-agent-hub
-```
-
-重新打开 Harness，进入 **设置 → Agent Hub 设备**。源码安装默认为待配置状态，在页面选择角色。
-
-1. 主机选择主机角色，配置监听地址、端口和 TLS 文件，绑定微信同步目标对应的主 Session，再生成一次性配对码。
-2. 从机选择从机角色，填写 `https://你的公网IP:端口`、配对码、设备名称和项目目录，点击“绑定并自动连接”。私有 CA 需要额外提供公开 CA 证书。
-3. 检查设备在线、通信正常、固定 Session 就绪后，通过微信让主 Agent 查询设备并派发任务。
-
-IP 直连支持 HTTPS/WSS，不需要域名；证书 SAN 必须匹配该 IP。公开包不预置运营主机、证书或凭据。Windows 桌面安装器、源码安装和解绑见[安装指南](docs/INSTALL.md)。
+升级先核对主机的构建号和 Worker 能力，再更新 DSH 主机，最后更新从机。现有设备继续使用已配对身份和固定会话。首次安装按管理页完成主机检查、配对和会话绑定。在 DSH 主机中点「发送测试任务」核实执行和回执。
 
 ## 任务与通知
 

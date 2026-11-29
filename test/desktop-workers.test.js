@@ -183,3 +183,27 @@ test('cold start interrupts a task that never reached the runtime and a missing 
   assert.equal((await manager.unpair()).unpaired, true)
   assert.equal((await manager.status()).paired, false)
 })
+
+test('an in-place desktop upgrade refuses active work and freezes a drained endpoint', async t => {
+  const dir = temp(t)
+  const hub = await new Hub({ dbPath: join(dir, 'hub.sqlite'), adminToken: 'test-token', port: 0 }).listen()
+  t.after(() => hub.close())
+  hub.bindMaster({ session_id: 'master', bot_id: 'wx', target_id: 'user' })
+  const adapter = new FakeAdapter()
+  adapter.bindSession = async () => ({ session_id: 'fixed' })
+  const manager = new DesktopManager({ runtime: 'codex', home: join(dir, 'worker'), adapterFactory: () => adapter })
+  t.after(() => manager.close())
+  const hubUrl = 'http://127.0.0.1:' + hub.server.address().port
+  await manager.pair({ hub: hubUrl, code: hub.createPair('master').code, name: 'Codex worker', cwd: dir })
+  await manager.bind({ session_id: null })
+  const device = await until(() => hub.listDevices('master').find(d => d.online && d.endpoints[0]?.ready))
+  const endpoint_id = device.id + ':codex'
+  const task = hub.dispatch('master', { endpoint_id, prompt: 'continue executing during attempted upgrade' })
+  await assert.rejects(async () => manager.current.worker.prepareDesktopRestart(), /runtime-has-active-tasks/)
+  await until(() => adapter.runs.length === 1)
+  adapter.finish(task.id)
+  await until(() => hub.task('master', task.id).status === 'completed')
+  await manager.current.worker.prepareDesktopRestart()
+  assert.throws(() => hub.dispatch('master', { endpoint_id, prompt: 'stop accepting during upgrade' }), /offline/)
+  assert.equal((await manager.status()).worker.endpoints[0].session_id, 'fixed')
+})

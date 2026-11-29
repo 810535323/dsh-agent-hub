@@ -11,6 +11,8 @@ import { releaseIndex } from './releases.js'
 import { workerHome, dataHome } from './installation.js'
 import { autostartRegistration, removeAutostart } from './autostart.js'
 import { inspectSession } from './harness-host.js'
+import { configuredPublicCA } from './hub.js'
+import { buildInfo } from './build-info.js'
 
 export class PluginController {
   constructor(ctx, config = {}) {
@@ -79,10 +81,18 @@ export class PluginController {
       if (input.host !== undefined) next.host = requireText(input.host, 'host', 100)
       if (input.port !== undefined) { if (!Number.isInteger(input.port) || input.port < 1 || input.port > 65535) throw fail('invalid-port'); next.port = input.port }
       if (input.workerHome !== undefined) next.workerHome = resolve(requireText(input.workerHome, 'worker-home', 2048))
-      // TLS files remain local settings; the page never accepts or returns a private key's contents.
-      if (input.certFile || input.keyFile) {
-        if (!input.certFile || !input.keyFile) throw fail('tls-cert-and-key-required')
-        next.tls = { certFile: resolve(input.certFile), keyFile: resolve(input.keyFile) }
+      if (input.certFile !== undefined || input.keyFile !== undefined || input.caFile !== undefined) {
+        const tls = { ...next.tls }
+        if (input.certFile !== undefined || input.keyFile !== undefined) {
+          if (!input.certFile || !input.keyFile) throw fail('tls-cert-and-key-required')
+          tls.certFile = resolve(requireText(input.certFile, 'tls-cert-file', 2048))
+          tls.keyFile = resolve(requireText(input.keyFile, 'tls-key-file', 2048))
+        }
+        if (input.caFile === null) delete tls.caFile
+        else if (input.caFile !== undefined) tls.caFile = resolve(requireText(input.caFile, 'tls-ca-file', 2048))
+        if (tls.caFile && (!tls.certFile || !tls.keyFile)) throw fail('tls-cert-and-key-required')
+        configuredPublicCA(tls)
+        if (tls.certFile && tls.keyFile) next.tls = tls
       }
       writeConfig(this.settingsPath, next)
       await this.stopRuntime(); this.settings = next; await this.activate()
@@ -126,11 +136,17 @@ export class PluginController {
     return this.master.hub.bindMaster(input)
   }
   async status() {
-    const settings = { role: this.settings.role, host: this.settings.host, port: this.settings.port, publicUrl: this.settings.publicUrl, workerHome: this.settings.workerHome, tls: !!this.settings.tls }
-    const base = { version: 'latest', phase: this.phase, error: this.error, settings, started_at: this.startedAt, autostart: 'harness', hostname: hostname(), defaults: { hub: deploymentDefaults().hub || '', name: hostname() } }
+    const settings = { role: this.settings.role, host: this.settings.host, port: this.settings.port, publicUrl: this.settings.publicUrl, workerHome: this.settings.workerHome, tls: !!this.settings.tls, ca_configured: !!this.settings.tls?.caFile }
+    const base = { ...buildInfo(), phase: this.phase, error: this.error, settings, started_at: this.startedAt, autostart: 'harness', hostname: hostname(), defaults: { hub: deploymentDefaults().hub || '', name: hostname() } }
     if (this.master) {
       const { hub } = this.master
-      base.master = { masters: hub.store.all('masters'), devices: hub.listDevices(), active_tasks: hub.store.all('tasks').filter((t) => !TERMINAL.has(t.status)).length }
+      const devices = hub.listDevices()
+      const { protocol_version, worker_types } = hub.health()
+      base.master = {
+        masters: hub.store.all('masters'), devices, active_tasks: hub.store.all('tasks').filter((t) => !TERMINAL.has(t.status)).length,
+        protocol_version, worker_types,
+        ca_available: !!hub.publicCA, test_tasks: hub.consoleTests(devices),
+      }
       base.master.reports = this.master.coordinator.reportStatus()
       base.master.pairs = hub.store.all('pair_history').map(({ public_id, master_id, created_at, expires_at, used_at }) => ({ pair_id: public_id, master_id, created_at, expires_at, status: used_at ? 'used' : expires_at < Date.now() ? 'expired' : 'unused' })).slice(-20)
       base.releases = releaseIndex(this.baseConfig.releaseDir || join(this.home, 'releases'))
@@ -150,6 +166,16 @@ export class PluginController {
     if (method === 'settings.save') return this.configure(input)
     if (method === 'targets.list') return { targets: await this.targets() }
     if (method === 'master.bind') return this.run(() => this.bindMaster(input))
+    if (method === 'tls.ca.export') {
+      if (!this.master) throw fail('master-not-running')
+      if (!this.master.hub.publicCA) throw fail('public-ca-unavailable')
+      return this.master.hub.publicCA
+    }
+    if (method === 'device.test' || method === 'device.test.cancel') return this.run(() => {
+      if (!this.master) throw fail('master-not-running')
+      const { hub } = this.master
+      return method === 'device.test' ? hub.runConsoleTest(input) : hub.cancelConsoleTest(input.task_id)
+    })
     if (method === 'device.unpair') return this.run(() => {
       if (!this.master) throw fail('master-not-running')
       const device = this.master.hub.store.get('devices', requireText(input.device_id, 'device-id', 256))

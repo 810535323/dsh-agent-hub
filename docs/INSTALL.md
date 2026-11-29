@@ -4,26 +4,22 @@
 
 公开包不预置主机地址或证书。从机主动建立 WSS，无需开放入站端口。主机所有者提供 HTTPS 地址、一次性配对码，以及使用私有 CA 时的公开 CA 证书。
 
-已安装 `dsh` CLI 时可使用原生插件管理器，重新打开 Harness 后在页面选择角色：
+## 在桌面端安装或升级
 
-```sh
-dsh plugin --profile desktop add github:810535323/dsh-agent-hub
-```
+1. 在 DeepSeek Harness 打开「设置 → 插件」。在添加插件的包地址中填写 `github:810535323/dsh-agent-hub`，也可以使用安装包里的 `dsh-agent-hub.tgz`。如果安装源为本地文件，先放到固定目录，再填 `file:` 加绝对路径。
+2. 已安装时在同一页面更新 `dsh-agent-hub`，并按应用提示重新加载或重启。更新本地包时选用新的包路径，以便桌面端区分构建。
+3. 打开「设置 → Agent Hub 设备」。首次安装选择主机或从机。升级后核对原角色和主机会话，再检查主机卡片上的构建号和支持的 Worker 类型。
 
-或者克隆仓库，安装依赖后通过 `link:` 注册到开发目录：
+DSH `0.2.2-rc.5` 的 `desktop` profile 由 Electron 管理。安装到桌面应用时优先用上面的界面。Windows 实测该版本的**应用内置 CLI**可在应用完全退出后操作已初始化的桌面 profile；独立 npm CLI 遇到 Electron profile 错误时用桌面应用。`0.2.1-rc.2` 已验证内置 CLI 的安装路径，其他版本可先用 `-CheckOnly` 确认。 [DeepSeek Harness 桌面文档](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/desktop/README.zh.md)
 
-```sh
-git clone https://github.com/810535323/dsh-agent-hub.git
-cd dsh-agent-hub
-pnpm install --frozen-lockfile
-dsh plugin --profile desktop add link:/ABSOLUTE/PATH/dsh-agent-hub
-```
+首次设置主机时填写对外 HTTPS 地址所对应的监听和证书，绑定 DSH-IM 微信会话同步目标。使用私有 CA 时，在 TLS 设置中填写公开 CA 文件路径并保存，随后点「导出公开 CA 证书」分发给从机。公网公信证书可直接使用系统信任链。
 
-源码中的 JavaScript 和客户端入口可直接运行，无需构建。桌面软件未将 `dsh` 放入 PATH 时，可使用安装目录下的原生 CLI；Windows 用户也可使用下述安装器。
+## Windows 离线安装器
 
-Windows ZIP `agent-hub-harness.zip` 包含安装器、插件和运行依赖。从源码运行安装器前必须先安装依赖。在 Windows 上解压后运行：
+解压 `agent-hub-harness.zip`。先启动一次 Harness 初始化桌面配置，再完全退出应用，可先运行只读检查，再执行安装或升级。
 
 ```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-harness.ps1 -HarnessPath 'C:\DSH\DeepSeek Harness.exe' -CheckOnly
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-harness.ps1 -HarnessPath 'C:\DSH\DeepSeek Harness.exe'
 ```
 

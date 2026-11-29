@@ -2,7 +2,7 @@ import { now } from './util.js'
 import { TERMINAL, resultOnly } from './protocol.js'
 
 export function reportable(task) {
-  if (!task || (!TERMINAL.has(task.status) && task.status !== 'uncertain')) return false
+  if (!task || task.console_test || (!TERMINAL.has(task.status) && task.status !== 'uncertain')) return false
   // Upgrades must not turn archived internal lookup steps into new WeChat reports.
   const lookup = task.codex_call?.mode === 'search' && task.codex_call.continue_after_search
   return !lookup || task.status === 'uncertain' || Boolean(task.codex_resolution && task.codex_resolution.state !== 'continued')

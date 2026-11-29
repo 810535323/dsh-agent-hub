@@ -1,7 +1,7 @@
 import http from 'node:http'
 import https from 'node:https'
-import { readFileSync } from 'node:fs'
-import { randomUUID } from 'node:crypto'
+import { readFileSync, realpathSync, statSync } from 'node:fs'
+import { randomUUID, X509Certificate } from 'node:crypto'
 import { dirname, join, resolve } from 'node:path'
 import { WebSocketServer, WebSocket } from 'ws'
 import { Store } from './store.js'
@@ -12,6 +12,7 @@ import { serveRelease } from './releases.js'
 import { ensureTaskNotice } from './reports.js'
 import { searchTasks } from './task-search.js'
 import { DESKTOP_PROFILE, DESKTOP_RUNTIMES, deviceRuntime, isDesktopRuntime } from './runtime-kind.js'
+import { buildInfo } from './build-info.js'
 import {
   ATTACHMENTS, ATTACHMENT_DATA, CHUNK_TYPE, AttachmentReceiver, attachmentCapabilities, peerCapabilities,
   attachmentBytes, attachmentError, peerAttachmentError, publishBundle, readAttachmentSources, readPublishedBundle, sendAttachmentMessage,
@@ -24,6 +25,53 @@ async function body(req) {
 }
 const reply = (res, status, value) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(value)) }
 
+const CONSOLE_TEST_ANSWER = 'AGENT_HUB_OK'
+const CONSOLE_TEST_PROMPT = 'This is an Agent Hub connection test. Reply with exactly AGENT_HUB_OK. Do not call tools, change files, or ask questions.'
+const MAX_CA_FILE_BYTES = 64 * 1024
+
+function publicRootCertificate(data) {
+  if (data.length > MAX_CA_FILE_BYTES) return null
+  const pem = data.toString('utf8').trim()
+  if (!/^-----BEGIN CERTIFICATE-----\r?\n(?:[A-Za-z0-9+/]+={0,2}\r?\n)+-----END CERTIFICATE-----$/.test(pem)) return null
+  try {
+    const cert = new X509Certificate(pem)
+    const time = Date.now()
+    if (!cert.ca || !cert.checkIssued(cert) || !cert.verify(cert.publicKey) ||
+        !(Date.parse(cert.validFrom) <= time && time <= Date.parse(cert.validTo))) return null
+    return { filename: 'agent-hub-ca.pem', pem: cert.toString(), fingerprint: cert.fingerprint256 }
+  } catch { return null }
+}
+
+function issuedBy(child, parent) {
+  return child.checkIssued(parent) && child.verify(parent.publicKey)
+}
+
+function matchesListener(certificate, root) {
+  const chain = certificate.toString('utf8').match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) || []
+  if (!chain.length) return false
+  const [leaf, ...intermediates] = chain.map(pem => new X509Certificate(pem))
+  let child = leaf
+  for (const parent of [...intermediates, root]) {
+    if (child.fingerprint256 === root.fingerprint256 || issuedBy(child, root)) return true
+    if (!parent.ca || !issuedBy(child, parent)) break
+    child = parent
+  }
+  return false
+}
+
+export function configuredPublicCA(tls, certificate) {
+  if (!tls?.caFile) return null
+  try {
+    const source = realpathSync(tls.caFile)
+    const info = statSync(source)
+    if (info.isFile() && info.size <= MAX_CA_FILE_BYTES && source !== realpathSync(tls.keyFile)) {
+      const ca = publicRootCertificate(readFileSync(source))
+      if (ca && matchesListener(certificate || readFileSync(tls.certFile), new X509Certificate(ca.pem))) return ca
+    }
+  } catch {}
+  throw fail('invalid-public-ca')
+}
+
 export class Hub {
   constructor({ dbPath, adminToken, host = '127.0.0.1', port = 9444, tls, releaseDir, allowInsecure = false, onMailbox = () => {},
     attachmentDir = join(dirname(dbPath), 'attachments'), attachmentSourceDir = join(dirname(dbPath), 'attachment-inbox'),
@@ -34,8 +82,10 @@ export class Hub {
       const status = e.code === 'offline' ? 409 : ['attachment-file-too-large', 'attachment-task-too-large'].includes(e.code) ? 413 : 400
       reply(res, status, { ok: false, error: e.code || 'request-failed' })
     })
+    const cert = tls ? readFileSync(tls.certFile) : null
+    this.publicCA = configuredPublicCA(tls, cert) || (cert && publicRootCertificate(cert))
     this.server = tls
-      ? https.createServer({ cert: readFileSync(tls.certFile), key: readFileSync(tls.keyFile), minVersion: 'TLSv1.2' }, listener)
+      ? https.createServer({ cert, key: readFileSync(tls.keyFile), minVersion: 'TLSv1.2' }, listener)
       : http.createServer(listener)
     this.store = new Store(dbPath); this.adminToken = adminToken; this.host = host; this.port = port
     this.releaseDir = releaseDir
@@ -61,6 +111,12 @@ export class Hub {
     return this
   }
   notify() { try { Promise.resolve(this.onMailbox()).catch(() => {}) } catch {} }
+  health() {
+    return {
+      ok: true, protocol: VERSION, protocol_version: PROTOCOL_VERSION, ...buildInfo(), runtime: 'harness',
+      desktop_worker_profile: DESKTOP_PROFILE, desktop_runtimes: DESKTOP_RUNTIMES, worker_types: ['harness', ...DESKTOP_RUNTIMES],
+    }
+  }
   bindMaster({ session_id, bot_id, target_id }) {
     for (const [k, v] of Object.entries({ session_id, bot_id, target_id })) requireText(v, k, 256)
     return this.store.put('masters', { id: session_id, session_id, bot_id, target_id })
@@ -117,7 +173,8 @@ export class Hub {
     if (endpoint.runtime !== deviceRuntime(device)) throw fail('worker-profile-mismatch')
     return { endpoint, device }
   }
-  dispatch(masterId, { endpoint_id, prompt, attachments = [], return_attachments = false, codex }) {
+  dispatch(masterId, input) { return this.#dispatch(masterId, input, false) }
+  #dispatch(masterId, { endpoint_id, prompt, attachments = [], return_attachments = false, codex }, consoleTest) {
     requireText(prompt, 'prompt', 65536)
     const { endpoint, device } = this.ownedEndpoint(masterId, endpoint_id)
     if (codex !== undefined || legacyCodexDispatch({ runtime: endpoint.runtime, prompt })) throw fail('legacy-codex-routing-unsupported')
@@ -131,6 +188,7 @@ export class Hub {
       id: 'task_' + randomUUID(), attempt_id: randomUUID(), master_id: masterId, device_id: device.id,
       endpoint_id, runtime: endpoint.runtime, session_id: endpoint.session_id, binding_version: endpoint.binding_version,
       prompt, status: 'dispatched', created_at: now(), business_outcome: 'unassessed',
+      ...(consoleTest ? { console_test: true } : {}),
     }
     if (requested && !supported) task.attachment_status = 'unsupported-peer'
     if (requested && supported) {
@@ -153,6 +211,41 @@ export class Hub {
     this.flush(connection)
     return this.publicTask(task)
   }
+  runConsoleTest({ endpoint_id, binding_version }) {
+    const endpointId = requireText(endpoint_id, 'endpoint-id', 256)
+    const endpoint = this.store.get('endpoints', endpointId)
+    const device = endpoint && this.store.get('devices', endpoint.device_id)
+    if (!device || device.revoked_at) throw fail('unknown-endpoint')
+    if (endpoint.binding_version !== binding_version) throw fail('stale-binding')
+    if (this.store.all('tasks').some(task => task.console_test && task.endpoint_id === endpointId && !TERMINAL.has(task.status))) throw fail('test-already-active')
+    const task = this.#dispatch(device.master_id, { endpoint_id: endpointId, prompt: CONSOLE_TEST_PROMPT }, true)
+    return this.consoleTestStatus(task)
+  }
+  cancelConsoleTest(id) {
+    const task = this.store.get('tasks', requireText(id, 'task-id', 256))
+    if (!task?.console_test) throw fail('unknown-test-task')
+    if (task.cancel_requested) return this.consoleTestStatus(task)
+    return this.consoleTestStatus(this.cancel(task.master_id, task.id))
+  }
+  consoleTests(devices) {
+    const endpointIds = new Set(devices.flatMap(device => device.endpoints.map(endpoint => endpoint.id)))
+    const latest = new Map()
+    for (const task of this.store.all('tasks').reverse()) {
+      if (task.console_test && endpointIds.has(task.endpoint_id) && !latest.has(task.endpoint_id)) latest.set(task.endpoint_id, this.consoleTestStatus(task))
+    }
+    return [...latest.values()]
+  }
+  consoleTestStatus(task) {
+    const receipt = task.result_message_id && this.store.receipt(task.result_message_id)
+    const answer = task.result?.answer?.trim() || ''
+    return {
+      task_id: task.id, endpoint_id: task.endpoint_id, session_id: task.session_id, status: task.status,
+      created_at: task.created_at, cancel_requested: !!task.cancel_requested, connection_lost: !!task.connection_lost,
+      reason: task.result?.reason || task.reason || null,
+      answer: answer.slice(0, 300), reply_matches: task.status === 'completed' && answer === CONSOLE_TEST_ANSWER,
+      receipt: receipt?.payload.persisted === true ? { id: receipt.message_id, persisted: true, received_at: receipt.payload.received_at } : null,
+    }
+  }
   searchTasks(masterId, options = {}) {
     const { endpoint_id, task_id } = options
     if (endpoint_id) this.ownedEndpoint(masterId, endpoint_id)
@@ -160,7 +253,7 @@ export class Hub {
       const task = this.task(masterId, task_id)
       if (endpoint_id && task.endpoint_id !== endpoint_id) throw fail('unknown-task')
     }
-    return searchTasks(this.store.all('tasks').filter(task => task.master_id === masterId), options)
+    return searchTasks(this.store.all('tasks').filter(task => task.master_id === masterId && !task.console_test), options)
   }
   publicTask(task) { const { prompt, request_prompt, ...safe } = task; return safe }
   task(masterId, id) {
@@ -290,7 +383,7 @@ export class Hub {
         if (!TERMINAL.has(task.status) && (rank[m.payload.status] >= (rank[task.status] ?? 0) || (task.status === 'uncertain' && m.payload.status === 'running' && m.payload.native_turn_id))) {
           const reason = m.payload.status === 'uncertain' && typeof m.payload.reason === 'string' && /^[a-zA-Z0-9_/-]{1,100}$/.test(m.payload.reason) ? m.payload.reason : undefined
           this.store.put('tasks', { ...task, status: m.payload.status, reason, connection_lost: false, native_turn_id: typeof m.payload.native_turn_id === 'string' ? m.payload.native_turn_id : task.native_turn_id })
-          if (m.payload.status === 'uncertain' && (!this.store.get('mailbox', task.id) || task.status !== 'uncertain')) this.store.put('mailbox', { id: task.id, task_id: task.id, master_id: task.master_id, state: 'pending', created_at: now() })
+          if (!task.console_test && m.payload.status === 'uncertain' && (!this.store.get('mailbox', task.id) || task.status !== 'uncertain')) this.store.put('mailbox', { id: task.id, task_id: task.id, master_id: task.master_id, state: 'pending', created_at: now() })
         }
       } else if (m.type === 'task.result') {
         if (!TERMINAL.has(task.status)) {
@@ -328,7 +421,7 @@ export class Hub {
         if (i?.task_id === task.id && i.kind === 'question' && i.decision_pending && !i.resolved && !TERMINAL.has(task.status)) {
           this.store.put('interactions', { ...i, decision: null, decision_pending: false })
           const id = 'interaction:' + i.id + ':' + m.message_id
-          this.store.put('mailbox', { id, interaction_id: i.id, task_id: task.id, master_id: task.master_id, state: 'pending', reason: 'invalid-answer', created_at: now() })
+          if (!task.console_test) this.store.put('mailbox', { id, interaction_id: i.id, task_id: task.id, master_id: task.master_id, state: 'pending', reason: 'invalid-answer', created_at: now() })
         }
       } else throw fail('unknown-message')
       this.store.received(m, ack)
@@ -338,8 +431,10 @@ export class Hub {
   persistResult(task, result, messageId) {
     const finished = { ...task, status: result.status, result, result_message_id: messageId, finished_at: now(), connection_lost: false }
     this.store.put('tasks', finished)
-    this.store.put('mailbox', { id: task.id, task_id: task.id, master_id: task.master_id, state: 'pending', revision: messageId, created_at: now() })
-    ensureTaskNotice(this.store, finished)
+    if (!task.console_test) {
+      this.store.put('mailbox', { id: task.id, task_id: task.id, master_id: task.master_id, state: 'pending', revision: messageId, created_at: now() })
+      ensureTaskNotice(this.store, finished)
+    }
     for (const i of this.store.all('interactions').filter((i) => i.task_id === task.id && !i.resolved)) this.store.put('interactions', { ...i, resolved: true })
   }
   receiveResultAttachments(c, task, message, result, ack) {
@@ -369,7 +464,7 @@ export class Hub {
   }
   async handleHttp(req, res) {
     const u = new URL(req.url, 'http://localhost')
-    if (req.method === 'GET' && u.pathname === '/health') return reply(res, 200, { ok: true, protocol: VERSION, protocol_version: PROTOCOL_VERSION, version: 'latest', runtime: 'harness', desktop_worker_profile: DESKTOP_PROFILE, desktop_runtimes: DESKTOP_RUNTIMES })
+    if (req.method === 'GET' && u.pathname === '/health') return reply(res, 200, this.health())
     if (this.releaseDir && await serveRelease(req, res, this.releaseDir)) return
     if (!this.allowInsecure && !req.socket.encrypted && !isLoopback(req.socket.remoteAddress)) return reply(res, 403, { ok: false, error: 'https-required' })
     if (req.method === 'POST' && u.pathname === '/v2/enroll') return reply(res, 200, { ok: true, ...this.enroll(await body(req)) })

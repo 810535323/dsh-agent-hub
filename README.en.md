@@ -23,23 +23,16 @@ flowchart LR
 - Separate records for result receipt, main-AI summarization and WeChat delivery; results wait durably while the main Session is busy.
 - Each worker uses its own models, credentials and permissions.
 
-## Quick start
+## Install by role
 
-The first verified combination is **Windows, Harness 0.2.1-rc.2 desktop profile and Node 24.21.0**. Harness needs bundled Node 24+ and compatible native Session, tools and approval services. The Hub also requires DSH-IM with WeChat Session synchronization enabled. Verify compatibility before adopting another Harness release.
+| Target | Prerequisites | Install |
+| --- | --- | --- |
+| **DSH Hub** | Harness with bundled Node 24+ and DSH-IM WeChat session sync | Install or update from Harness **Settings → Plugins**, then choose the Hub role and bind WeChat in **Agent Hub devices**. [Hub setup](docs/INSTALL.en.md) |
+| **DSH worker** | Harness with bundled Node 24+, Hub URL and pairing code | Install the same DSH plugin, then choose the worker role in **Agent Hub devices**. [DSH worker setup](docs/INSTALL.en.md) |
+| **Codex worker** | Node 24+ and a signed-in local Codex | On Windows, extract `agent-hub-codex.zip` and double-click `install-codex.cmd`. The installer verifies the plugin and opens local management. [Codex setup](docs/DESKTOP-WORKERS.en.md) |
+| **Antigravity worker** | Node 24+ and `agy` with ACP support | Install the Antigravity plugin and enable its sidecar. [Antigravity setup](docs/DESKTOP-WORKERS.en.md#antigravity-worker) |
 
-With the native `dsh` CLI installed:
-
-```sh
-dsh plugin --profile desktop add github:810535323/dsh-agent-hub
-```
-
-Reopen Harness and go to **Settings → Agent Hub devices** (currently labeled **设置 → Agent Hub 设备**). A source installation starts in setup mode; choose its role on the page.
-
-1. On the Hub, configure the listener, port and TLS files. Bind the main Session associated with a synchronized WeChat target, then generate a one-time pairing code.
-2. On a worker, enter `https://YOUR_PUBLIC_IP:PORT`, the code, a device name and a working directory. Pair and connect. Supply the public CA certificate when using a private CA.
-3. Check that the device is online and its persistent Session is ready. Ask the main Agent through WeChat to list devices and dispatch work.
-
-Direct IP connections use HTTPS/WSS without a domain; the certificate SAN must match the IP. Public packages contain no operator address, certificates or credentials. See [installation](docs/INSTALL.en.md) for the Windows desktop installer, source installation and unpairing.
+For upgrades, check the Hub build and supported worker types, update the Hub first, then update the workers. Existing devices reuse their pairing and fixed sessions. For a new worker, complete preflight, pairing and binding, then send a test task from the Hub console and check the receipt.
 
 ## Tasks and notifications
 

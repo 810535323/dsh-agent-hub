@@ -7,9 +7,12 @@
   "extensions": {
     "com.openai": {
       "requires_local_executor": true,
+      "onboardingSkill": "./skills/agent-hub-setup/SKILL.md",
       "interface": {
         "displayName": "Agent Hub Worker",
-        "shortDescription": "Manage a local Agent Hub worker and its fixed Codex session."
+        "shortDescription": "Check the Codex worker. Open local settings to pair and bind its session.",
+        "defaultPrompt": ["查看 Agent Hub 从机状态并显示如何打开管理页。"],
+        "websiteURL": "https://github.com/810535323/dsh-agent-hub/blob/main/docs/DESKTOP-WORKERS.md"
       }
     }
   }

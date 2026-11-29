@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { desktopWorkerHome } from '../installation.js'
-import { pairDesktopWorker, unpairWorker } from '../pairing.js'
+import { pairDesktopWorker, preflightDesktopHub, unpairWorker } from '../pairing.js'
 import { hasDesktopProfile, isDesktopRuntime } from '../runtime-kind.js'
 import { fail, safeError } from '../util.js'
 import { readWorkerConfig, startWorkerRuntime } from '../worker-runtime.js'
@@ -62,15 +62,41 @@ export class DesktopManager {
       const saved = JSON.parse(readFileSync(this.configPath, 'utf8'))
       if (hasDesktopProfile(saved, this.runtime)) config = {
         device_id: saved.device_id, hub: saved.hub, name: saved.name, cwd: saved.cwd,
+        initial_session_id: saved.initial_session_id,
       }
     } catch {}
     const phase = this.error ? 'error' : worker?.endpoints.some(endpoint => endpoint.ready) && worker.connected ? 'running' : config ? 'waiting' : 'unpaired'
-    return { runtime: this.runtime, paired: !!config, phase, error: this.error || null, config, worker }
+    const session_id = worker?.endpoints.find(endpoint => endpoint.runtime === this.runtime)?.session_id
+    const binding = active?.adapters?.[this.runtime]?.binding
+    const session = session_id && binding?.id === session_id ? { title: binding.title, cwd: binding.directory } : null
+    return { runtime: this.runtime, paired: !!config, phase, error: this.error || null, config, worker, session }
   }
-  pair({ hub, code, name, cwd, ca_pem }) {
+  preflight(input) {
+    const config = this.current?.config
+    const trust = config && input.ca_pem === undefined && input.hub === config.hub ? { ca_file: config.ca_file } : {}
+    return preflightDesktopHub(this.runtime, { ...input, ...trust })
+  }
+  async probe(operation) {
+    if (this.runtime !== 'codex') throw fail('unsupported-worker-profile')
+    const adapter = await this.adapterFactory({ cwd: process.cwd() })
+    try { return await operation(adapter) } finally { await adapter.close?.() }
+  }
+  sessions() {
+    return this.serialize(() => this.probe(adapter => adapter.listSessions()))
+  }
+  pair({ hub, code, name, cwd, ca_pem, session_id }) {
     return this.serialize(async () => {
-      const result = await pairDesktopWorker(this.home, this.runtime, { hub, code, name, cwd, ca_pem })
+      if (existsSync(this.configPath)) throw fail('already-paired-use-replace-explicitly')
+      if (session_id !== undefined) {
+        if (this.runtime !== 'codex') throw fail('unsupported-worker-profile')
+        if (session_id !== null) {
+          const selected = await this.probe(adapter => adapter.inspectSession(session_id, cwd))
+          cwd = selected.cwd
+        } else if (typeof cwd !== 'string' || !isAbsolute(cwd)) throw fail('workspace-directory-required')
+      }
+      const result = await pairDesktopWorker(this.home, this.runtime, { hub, code, name, cwd, ca_pem, session_id })
       await this.activate()
+      if (session_id !== undefined) await this.current.worker.bindSession(this.runtime, session_id)
       return result
     })
   }
@@ -87,6 +113,9 @@ export class DesktopManager {
       if (!this.current) throw fail('desktop-worker-not-paired')
       return this.current.worker.bindSession(this.runtime, session_id)
     })
+  }
+  prepareRestart() {
+    return this.serialize(() => this.current?.worker.prepareDesktopRestart())
   }
   unpair() {
     return this.serialize(async () => {

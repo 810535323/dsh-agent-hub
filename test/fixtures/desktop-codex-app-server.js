@@ -10,6 +10,7 @@ let initialized = false
 let threadId
 let currentTurn
 let turnCount = 0
+const titles = new Map()
 
 function send(value) { process.stdout.write(`${JSON.stringify(value)}\n`) }
 function result(id, value) { send({ id, result: value }) }
@@ -18,7 +19,8 @@ function thread(id) {
   return {
     id, sessionId: id, cwd: mode === 'wrong-cwd' ? resolve(cwd, 'different-workspace') : cwd,
     ephemeral: false, canAcceptDirectInput: true, createdAt: 1740000000, updatedAt: 1740000000,
-    cliVersion: '0.171.0', preview: '', projectId: null, status: currentTurn ? { type: 'active', activeFlags: [] } : { type: threadId === id ? 'idle' : 'notLoaded' },
+    cliVersion: '0.171.0', name: titles.get(id) ?? (mode === 'discovery' && id === existing ? 'Fixture project' : null),
+    preview: 'private first prompt', projectId: null, status: currentTurn ? { type: 'active', activeFlags: [] } : { type: threadId === id ? 'idle' : 'notLoaded' },
     historyMode: 'paginated', modelProvider: 'openai', source: 'appServer', turns: [],
   }
 }
@@ -45,10 +47,22 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     initialized = true
   } else if (!initialized) {
     throw Error('initialize handshake missing')
+  } else if (method === 'thread/list' && mode === 'discovery') {
+    if (params.cursor === 'page-two') {
+      result(id, { data: [thread(existing), thread(dedicated)], nextCursor: null })
+    } else {
+      result(id, { data: [
+        thread(existing),
+        { ...thread('working'), status: { type: 'active', activeFlags: [] } },
+        { ...thread('missing-directory'), cwd: resolve(cwd, 'different-workspace') },
+        { ...thread('private'), ephemeral: true },
+      ], nextCursor: 'page-two' })
+    }
   } else if (method === 'thread/start') {
     threadId = dedicated
     result(id, { thread: thread(threadId) })
   } else if (method === 'thread/name/set') {
+    titles.set(params.threadId, params.name)
     result(id, {})
   } else if (method === 'thread/read') {
     const value = thread(params.threadId)

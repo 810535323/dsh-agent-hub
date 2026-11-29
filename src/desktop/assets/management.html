@@ -11,18 +11,55 @@
   </header>
   <p id="feedback" class="feedback" role="status" aria-live="polite" hidden></p>
 
+  <ol id="stages" class="stages" aria-label="Codex Worker 接入状态" hidden>
+    <li id="stage-installed">Worker 已安装</li>
+    <li id="stage-paired">已配对</li>
+    <li id="stage-connected">已连接</li>
+    <li id="stage-ready">固定会话可用</li>
+  </ol>
+  <p class="hint" id="worker-build" hidden></p>
+
   <section id="configuration" hidden>
     <h2>配对从机</h2>
     <form id="pair-form">
       <label>主控 HTTPS 地址<input name="hub" type="url" placeholder="https://hub.example.com" required maxlength="4096"></label>
-      <label>配对码<input name="code" type="password" required maxlength="1024" autocomplete="off"></label>
-      <label>项目目录<input name="cwd" required maxlength="4096" spellcheck="false"></label>
-      <label>设备名称（选填）<input name="name" maxlength="256"></label>
       <details>
         <summary>自建 CA 证书</summary>
-        <label>PEM 证书<textarea name="ca_pem" spellcheck="false" maxlength="65536" rows="4"></textarea></label>
+        <label>导入 PEM 证书文件<input id="ca-file" type="file" accept=".pem,.crt,.cer,application/x-pem-file"></label>
+        <label>PEM 证书<textarea name="ca_pem" spellcheck="false" maxlength="32000" rows="4"></textarea></label>
       </details>
-      <div class="actions"><button type="submit">配对</button></div>
+      <div id="hub-check" class="actions" hidden><button id="preflight" class="secondary" type="button">检查主控</button></div>
+      <dl id="hub-details" class="details" hidden>
+        <dt>版本</dt><dd id="hub-version">—</dd>
+        <dt>构建</dt><dd id="hub-build">—</dd>
+        <dt>提交</dt><dd id="hub-commit">—</dd>
+        <dt>协议</dt><dd id="hub-protocol">—</dd>
+        <dt>支持的从机</dt><dd id="hub-runtimes">—</dd>
+      </dl>
+      <fieldset id="pair-settings">
+        <div id="codex-target" hidden>
+          <label>固定会话<select id="session-mode">
+            <option value="">请选择</option>
+            <option value="existing">使用已有 Codex 会话</option>
+            <option value="new">在项目目录新建 Codex 会话</option>
+          </select></label>
+          <div id="existing-sessions" hidden>
+            <label>Codex 会话<select id="session-picker"><option value="">请选择</option></select></label>
+            <div class="actions"><button id="load-sessions" class="secondary" type="button">刷新会话列表</button></div>
+            <p id="sessions-summary" class="note" role="status" hidden></p>
+            <dl id="selected-session" class="details" hidden>
+              <dt>标题</dt><dd id="selected-title">—</dd>
+              <dt>会话 ID</dt><dd id="selected-id">—</dd>
+            </dl>
+          </div>
+          <p id="new-session-note" class="note" hidden>新建的空会话可能要在完成首个任务后才会出现在 Codex 的会话列表中。</p>
+        </div>
+        <label id="workspace-field">项目目录<input name="cwd" list="known-projects" required maxlength="4096" spellcheck="false"></label>
+        <datalist id="known-projects"></datalist>
+        <label>配对码<input name="code" type="password" required maxlength="128" autocomplete="off"></label>
+        <label>设备名称（选填）<input name="name" maxlength="256"></label>
+        <div class="actions"><button id="pair" type="submit">配对</button></div>
+      </fieldset>
     </form>
   </section>
 
@@ -36,13 +73,21 @@
     </dl>
     <div class="actions">
       <button id="check" class="secondary" type="button">检查连接</button>
+      <button id="check-build" class="secondary" type="button">检查主控兼容性</button>
       <button id="unpair" class="danger" type="button">解除配对</button>
     </div>
   </section>
 
   <section id="binding" hidden>
     <h2>固定会话</h2>
-    <dl><dt>会话 ID</dt><dd id="session-id">—</dd><dt>状态</dt><dd id="session-state">—</dd></dl>
+    <dl>
+      <dt>标题</dt><dd id="session-title">—</dd>
+      <dt>会话 ID</dt><dd id="session-id">—</dd>
+      <dt>项目目录</dt><dd id="session-directory">—</dd>
+      <dt>状态</dt><dd id="session-state">—</dd>
+    </dl>
+    <p id="bound-session-note" class="note" hidden>新建的空会话可能要在完成首个任务后才会出现在 Codex 的会话列表中。</p>
+    <div id="retry-binding" class="actions" hidden><button id="retry" type="button">重试选定的会话</button></div>
     <form id="bind-form">
       <label>已有会话 ID<input name="session_id" required maxlength="256" spellcheck="false"></label>
       <div class="actions">

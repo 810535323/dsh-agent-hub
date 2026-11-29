@@ -11,6 +11,7 @@ const FILE_APPROVAL = 'item/fileChange/requestApproval'
 const QUESTION = 'item/tool/requestUserInput'
 const MAX_ANSWER = 32768
 const MAX_PROMPT = 256 * 1024
+const NEW_THREAD_TITLE = 'DSH Codex worker'
 
 function workspace(path, code = 'invalid-codex-workspace') {
   try {
@@ -39,6 +40,17 @@ function verifyIdle(thread, allowUnloaded = false) {
   const status = thread.status?.type
   if (status === 'active') throw fail('codex-session-busy')
   if (status !== 'idle' && !(allowUnloaded && status === 'notLoaded')) throw fail('codex-session-unavailable')
+}
+
+function threadTitle(thread) {
+  return typeof thread.name === 'string' ? thread.name.trim().slice(0, 256) || null : null
+}
+
+function threadMetadata(thread, id, expectedCwd) {
+  const cwd = workspace(thread?.cwd, 'codex-session-workspace-mismatch')
+  verifyThread(thread, id, expectedCwd ? workspace(expectedCwd, 'codex-session-workspace-mismatch') : cwd)
+  verifyIdle(thread, true)
+  return { session_id: thread.id, title: threadTitle(thread), cwd }
 }
 
 function matchesTask(record, task) {
@@ -150,6 +162,39 @@ export class CodexAdapter {
     return this.bindSession(binding.session_id, cwd)
   }
 
+  async listSessions() {
+    const client = await this.connect(this.cwd)
+    const sessions = new Map()
+    const cursors = new Set()
+    let cursor
+    for (let page = 0; page < 4; page++) {
+      const result = await client.request('thread/list', {
+        cursor, limit: 25, sortKey: 'updated_at', sourceKinds: ['cli', 'vscode', 'appServer'],
+        modelProviders: [], archived: false, useStateDbOnly: true,
+      })
+      if (!Array.isArray(result?.data) || result.data.length > 25) throw fail('codex-app-server-invalid-frame')
+      for (const thread of result.data) {
+        try {
+          const entry = threadMetadata(thread)
+          sessions.set(entry.session_id, entry)
+        } catch { /* Skip threads that are busy, read-only or have no local workspace. */ }
+      }
+      cursor = result.nextCursor
+      if (cursor == null) return { sessions: [...sessions.values()], truncated: false }
+      requireText(cursor, 'codex-session-list-cursor', 4096)
+      if (cursors.has(cursor)) break
+      cursors.add(cursor)
+    }
+    return { sessions: [...sessions.values()], truncated: true }
+  }
+
+  async inspectSession(id, cwd) {
+    requireText(id, 'codex-session-id', 256)
+    const client = await this.connect(this.cwd)
+    const result = await client.request('thread/read', { threadId: id, includeTurns: false })
+    return threadMetadata(result?.thread, id, cwd)
+  }
+
   async bindSession(id, cwd = this.cwd) {
     if (this.active || this.preparing) throw fail('codex-session-busy')
     if (id !== null) requireText(id, 'codex-session-id', 256)
@@ -158,7 +203,7 @@ export class CodexAdapter {
     this.preparing = true
     try {
       const { thread } = await this.load(id, directory)
-      this.binding = { id: thread.id, directory }
+      this.binding = { id: thread.id, directory, title: id === null ? NEW_THREAD_TITLE : threadTitle(thread) }
       return { session_id: thread.id }
     } finally { this.preparing = false }
   }
@@ -171,7 +216,7 @@ export class CodexAdapter {
       const result = await client.request('thread/start', { cwd, ephemeral: false })
       thread = verifyThread(result?.thread, null, cwd)
       verifyIdle(thread)
-      await client.request('thread/name/set', { threadId: thread.id, name: 'DSH Codex worker' })
+      await client.request('thread/name/set', { threadId: thread.id, name: NEW_THREAD_TITLE })
     } else {
       const result = await client.request('thread/read', { threadId: id })
       thread = verifyThread(result?.thread, id, cwd)

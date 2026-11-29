@@ -4,30 +4,22 @@
 
 Public packages contain no operator address or certificate. Workers initiate outbound WSS connections and need no inbound port. The Hub owner supplies an HTTPS URL, a one-time pairing code and, for private CAs, the public CA certificate.
 
-## Native plugin installation
+## Install or update from the desktop app
 
-With the `dsh` CLI available:
+1. Open Harness **Settings → Plugins**. Add `github:810535323/dsh-agent-hub`, or use `dsh-agent-hub.tgz` from the installer archive. For a local archive, put it in a persistent directory and enter a `file:` specifier with its absolute path.
+2. Update an existing `dsh-agent-hub` from the same page and reload or restart as prompted. Use a new archive path when updating from a local file so the desktop app can distinguish builds.
+3. Open **Settings → Agent Hub devices**. Choose the Hub or worker role on first setup. After an update, check the existing role and main session, then verify the build and supported worker types shown in the Hub panel.
 
-```sh
-dsh plugin --profile desktop add github:810535323/dsh-agent-hub
-```
+Electron owns the Desktop profile in DSH `0.2.2-rc.5`. Prefer the app's plugin manager. The bundled CLI was checked on Windows against an initialized Desktop profile with the app closed, and the bundled installer path was previously verified with `0.2.1-rc.2`. If the standalone CLI reports an Electron-only profile, use Settings in Desktop. Run `-CheckOnly` to check another installation. [DeepSeek Harness Desktop docs](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/desktop/README.md)
 
-For source development:
-
-```sh
-git clone https://github.com/810535323/dsh-agent-hub.git
-cd dsh-agent-hub
-pnpm install --frozen-lockfile
-dsh plugin --profile desktop add link:/ABSOLUTE/PATH/dsh-agent-hub
-```
-
-JavaScript and the client entry are ready to run; no build is required. Reopen Harness and choose a role in **设置 → Agent Hub 设备**. If `dsh` is not on PATH, use the CLI distributed with Harness or the Windows installer below.
+On the Hub, configure the HTTPS listener and bind the synchronized WeChat target in DSH-IM. With a private CA, configure its public certificate path in TLS settings and select **Export public CA certificate** for workers. Publicly trusted certificates use the normal trust store.
 
 ## Windows desktop installer
 
-Extract `agent-hub-harness.zip` into a stable directory. When installing from source instead of a built archive, install dependencies first. Open Harness once, then run:
+Extract `agent-hub-harness.zip` into a stable directory. When installing from source instead of a built archive, install dependencies first. Open Harness once to initialize the desktop profile, then fully quit it. You can run the read-only check before installing or updating.
 
 ```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-harness.ps1 -HarnessPath 'C:\DSH\DeepSeek Harness.exe' -CheckOnly
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-harness.ps1 -HarnessPath 'C:\DSH\DeepSeek Harness.exe'
 ```
 

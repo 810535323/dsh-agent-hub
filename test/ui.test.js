@@ -2,18 +2,21 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs'
+import { X509Certificate } from 'node:crypto'
 import { PluginController } from '../src/controller.js'
 import { installManagement } from '../src/management.js'
 import { Hub } from '../src/hub.js'
 import { removeAutostart, autostartPaths } from '../src/autostart.js'
-import { postJson } from '../src/transport.js'
+import { getJson, postJson } from '../src/transport.js'
 import { writeConfig } from '../src/util.js'
-import { FakeHarnessContext, temp, until, autoReply } from './helpers.js'
+import { FakeAdapter, FakeHarnessContext, temp, until, autoReply } from './helpers.js'
 import { ensureClientRegistration } from '../src/client-registration.js'
 import { promisify } from 'node:util'
 import { execFile } from 'node:child_process'
 import { workerOwner } from '../src/worker-runtime.js'
 import { pairWorker } from '../src/pairing.js'
+import { Worker } from '../src/worker.js'
+import { testTLS, testTLSLeaf } from './tls-fixture.js'
 
 function context() {
   const ctx = new FakeHarnessContext(); ctx.tools = { register() {} }; ctx.routes = new Map()
@@ -96,6 +99,136 @@ test('native management carrier validates envelopes and returns classified error
   const failed = await (await route.fetch(request('bad'))).json()
   assert.equal(failed.result.error.code, 'offline')
   assert.equal(JSON.stringify(failed).includes('NEVER_RETURN'), false)
+})
+
+test('Hub health and the console identify the current build and supported worker types', async t => {
+  const ctx = context(), dir = temp(t)
+  ctx.dshIm = { send: async () => {} }
+  const controller = new PluginController(ctx, { role: 'hub', port: 0, dataDir: dir, workerHome: join(dir, 'worker') })
+  t.after(() => controller.close())
+  await controller.start()
+  const { hub } = await until(() => controller.master)
+  const { body } = await getJson('http://127.0.0.1:' + hub.server.address().port + '/health')
+  assert.equal(body.protocol, 2)
+  assert.equal(body.protocol_version, '0.4.0')
+  assert.equal(body.desktop_worker_profile, 'agent-hub-desktop')
+  assert.deepEqual(body.desktop_runtimes, ['codex', 'antigravity'])
+  assert.deepEqual(body.worker_types, ['harness', 'codex', 'antigravity'])
+  assert.match(body.version, /^\d+\.\d+\.\d+/)
+  assert.ok(body.build)
+  const status = await controller.call('status')
+  assert.equal(status.build, body.build)
+  assert.equal(status.version, body.version)
+  assert.deepEqual(status.master.worker_types, body.worker_types)
+})
+
+test('host console exports the active public root and rejects certificates mixed with private material', async t => {
+  const ctx = context(), dir = temp(t), tls = testTLS()
+  ctx.dshIm = { send: async () => {} }
+  const controller = new PluginController(ctx, { role: 'hub', port: 0, dataDir: dir, workerHome: join(dir, 'worker'), tls })
+  t.after(() => controller.close())
+  await controller.start()
+  await until(() => controller.master)
+  const expected = new X509Certificate(readFileSync(tls.certFile)).fingerprint256
+  const verify = async () => {
+    assert.equal((await controller.call('status')).master.ca_available, true)
+    const ca = await controller.call('tls.ca.export')
+    assert.equal(ca.filename, 'agent-hub-ca.pem')
+    assert.equal(new X509Certificate(ca.pem).fingerprint256, expected)
+    assert.equal(ca.pem.includes('PRIVATE KEY'), false)
+    assert.equal(ca.fingerprint, expected)
+  }
+  await verify()
+  const combined = join(dir, 'combined.pem')
+  writeFileSync(combined, Buffer.concat([readFileSync(tls.certFile), readFileSync(tls.keyFile)]))
+  await assert.rejects(controller.call('settings.save', { role: 'hub', caFile: combined }), /invalid-public-ca/)
+  assert.equal(existsSync(join(dir, 'plugin-settings.json')), false)
+  await assert.rejects(controller.call('settings.save', { role: 'hub', caFile: tls.keyFile }), /invalid-public-ca/)
+  await assert.rejects(controller.call('settings.save', { role: 'hub', caFile: testTLS({ fresh: true }).certFile }), /invalid-public-ca/)
+  const leaf = testTLSLeaf(tls)
+  await controller.call('settings.save', { role: 'hub', ...leaf })
+  await until(() => controller.master)
+  assert.equal((await controller.call('status')).master.ca_available, false)
+  await assert.rejects(controller.call('tls.ca.export'), /public-ca-unavailable/)
+  await assert.rejects(controller.call('settings.save', { role: 'hub', caFile: leaf.certFile }), /invalid-public-ca/)
+  await controller.call('settings.save', { role: 'hub', caFile: tls.certFile })
+  await until(() => controller.master)
+  await verify()
+  const { status } = await getJson('https://127.0.0.1:' + controller.master.hub.server.address().port + '/tls/ca/export', { ca: readFileSync(tls.certFile) })
+  assert.equal(status, 401)
+  await controller.call('settings.save', { role: 'hub', caFile: null })
+  await until(() => controller.master)
+  assert.equal((await controller.call('status')).master.ca_available, false)
+  await controller.call('settings.save', { role: 'harness' })
+  await assert.rejects(controller.call('tls.ca.export'), /master-not-running/)
+})
+
+test('host console diagnostics reach each fixed worker session and preserve the real result receipt on restart', async t => {
+  const ctx = context(), dir = temp(t), workers = [], delivered = []
+  ctx.dshIm = { send: async (...args) => { delivered.push(args) } }
+  ctx.makeSession('main')
+  const settings = { role: 'hub', port: 0, dataDir: dir, workerHome: join(dir, 'worker') }
+  let controller = new PluginController(ctx, settings)
+  t.after(async () => { for (const worker of workers) await worker.close(); await controller.close() })
+  await controller.start()
+  const { hub, coordinator } = await until(() => controller.master)
+  hub.bindMaster({ session_id: 'main', bot_id: 'wx', target_id: 'person' })
+  const hubUrl = 'http://127.0.0.1:' + hub.server.address().port
+  const diagnostics = []
+  for (const runtime of ['harness', 'codex', 'antigravity']) {
+    const adapter = new FakeAdapter()
+    const session = adapter.id = `${runtime}-fixed-session`
+    const profile = runtime === 'harness' ? {} : { worker_profile: 'agent-hub-desktop', runtime }
+    const enrolled = hub.enroll({ code: hub.createPair('main').code, name: runtime, ...profile })
+    const worker = new Worker({ dbPath: join(dir, `${runtime}.sqlite`), localPort: 0, config: { hub: hubUrl, cwd: dir, ...enrolled, runtimes: [runtime] }, adapters: { [runtime]: adapter } })
+    workers.push(worker)
+    if (runtime !== 'harness') worker.store.put('bindings', { id: runtime, session_id: session, version: 1 })
+    await worker.start()
+    const endpoint = await until(() => hub.listDevices('main').find(device => device.id === enrolled.device_id)?.endpoints.find(e => e.ready))
+    const payload = { endpoint_id: endpoint.id, binding_version: endpoint.binding_version }
+    await assert.rejects(controller.call('device.test', { ...payload, binding_version: endpoint.binding_version + 1 }), /stale-binding/)
+    const diagnostic = await controller.call('device.test', { ...payload, prompt: 'not a diagnostic' })
+    assert.equal(diagnostic.session_id, session)
+    await assert.rejects(controller.call('device.test', payload), /test-already-active/)
+    const received = await until(() => adapter.runs[0])
+    assert.equal(received.id, diagnostic.task_id)
+    assert.equal(received.session_id, session)
+    assert.match(received.prompt, /AGENT_HUB_OK/)
+    assert.doesNotMatch(received.prompt, /not a diagnostic/)
+    if (runtime === 'codex') {
+      adapter.pending.get(diagnostic.task_id).hooks.interaction({ kind: 'question', interaction_id: 'unexpected', questions: [{ id: 'q', question: 'Unsolicited test question' }] })
+      await until(() => hub.task('main', diagnostic.task_id).status === 'waiting_input')
+      assert.deepEqual(hub.store.all('mailbox'), [])
+      await controller.call('device.test.cancel', { task_id: diagnostic.task_id })
+    } else {
+      adapter.finish(diagnostic.task_id, { status: 'completed', answer: runtime === 'harness' ? 'AGENT_HUB_OK' : 'different reply' })
+    }
+    const finished = await until(async () => (await controller.call('status')).master.test_tasks.find(task => task.task_id === diagnostic.task_id && task.receipt))
+    assert.equal(finished.status, runtime === 'codex' ? 'interrupted' : 'completed')
+    assert.equal(finished.reply_matches, runtime === 'harness')
+    assert.equal(finished.receipt.persisted, true)
+    const stored = hub.store.get('tasks', diagnostic.task_id)
+    assert.equal(finished.receipt.id, hub.store.receipt(stored.result_message_id).message_id)
+    diagnostics.push(finished)
+  }
+  assert.deepEqual(coordinator.pendingReports('main'), [])
+  assert.deepEqual(hub.searchTasks('main'), [])
+  assert.deepEqual(hub.store.all('notifications'), [])
+  assert.equal(ctx.submitted, undefined)
+  assert.deepEqual(delivered, [])
+  const ordinary = await postJson(hubUrl + '/v2/task/dispatch', { master_id: 'main', endpoint_id: diagnostics[0].endpoint_id, prompt: 'ordinary task', console_test: true }, { headers: { Authorization: 'Bearer ' + hub.adminToken } })
+  assert.equal(ordinary.body.task.console_test, undefined)
+  const ordinaryId = ordinary.body.task.id
+  await assert.rejects(controller.call('device.test.cancel', { task_id: ordinaryId }), /unknown-test-task/)
+  const adapter = workers[0].adapters.harness
+  await until(() => adapter.pending.has(ordinaryId))
+  adapter.finish(ordinaryId, { status: 'completed', answer: 'ordinary result' })
+  await until(() => coordinator.pendingReports('main').some(report => report.task_id === ordinaryId))
+  await controller.close()
+  controller = new PluginController(ctx, settings)
+  await controller.start()
+  await until(() => controller.master)
+  assert.deepEqual((await controller.call('status')).master.test_tasks, diagnostics.toReversed())
 })
 
 

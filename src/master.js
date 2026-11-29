@@ -12,7 +12,7 @@ export class MasterCoordinator {
     this.disposeIdle = ctx.on('agent/status', ({ status }) => { if (status !== 'running') this.tick() }, { global: true })
     this.disposeHuman = ctx.on('agent/inbox/claimed', ({ agent, message }) => {
       if (message?.role !== 'user' || message.source?.kind !== 'user' || !hub.store.get('masters', agent.id)) return
-      if (!hub.store.all('interactions').some((i) => i.master_id === agent.id && i.kind === 'question' && !i.resolved)) return
+      if (!hub.store.all('interactions').some((i) => i.master_id === agent.id && i.kind === 'question' && !i.resolved && !hub.store.get('tasks', i.task_id)?.console_test)) return
       hub.store.put('human_messages', { id: message.id, master_id: agent.id, text: (message.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n'), created_at: Date.now() })
     }, { global: true })
     for (const n of hub.store.all('notifications').filter((n) => n.state === 'sending')) hub.store.put('notifications', { ...n, state: 'unknown' })
@@ -40,7 +40,7 @@ export class MasterCoordinator {
         if (presented) { presented.controller.abort(); this.presentations.delete(i.id) }
         continue
       }
-      if (i.decision_pending || presented) continue
+      if (i.decision_pending || presented || this.hub.store.get('tasks', i.task_id)?.console_test) continue
       const id = 'interaction:' + i.id
       if (!this.hub.store.get('mailbox', id)) this.hub.store.put('mailbox', { id, task_id: i.task_id, interaction_id: i.id, master_id: i.master_id, state: 'pending', created_at: now() })
     }

@@ -2,7 +2,8 @@ param(
   [string]$HarnessPath,
   [string]$HarnessHome = $(if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }),
   [string]$WorkerHome,
-  [ValidateSet('harness','hub')][string]$Role = 'harness'
+  [ValidateSet('harness','hub')][string]$Role = 'harness',
+  [switch]$CheckOnly
 )
 $ErrorActionPreference = 'Stop'
 $sourceRoot = Split-Path $PSScriptRoot -Parent
@@ -45,13 +46,19 @@ $plugins = [IO.Path]::GetFullPath((Join-Path $HarnessHome 'plugins'))
 $target = [IO.Path]::GetFullPath((Join-Path $plugins 'dsh-agent-hub'))
 if ((Split-Path $target -Parent) -ne $plugins -or (Split-Path $target -Leaf) -ne 'dsh-agent-hub') { throw 'Invalid plugin installation target.' }
 $stage = Join-Path $plugins ('.agent-hub-stage-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $backup -Force | Out-Null
-foreach ($name in @('package.json','pnpm-lock.yaml','cordis.patch.yml')) { $path = Join-Path $profile $name; if (Test-Path -LiteralPath $path) { Copy-Item -LiteralPath $path -Destination (Join-Path $backup $name) } }
-if (Test-Path -LiteralPath $settingsPath) { Copy-Item -LiteralPath $settingsPath -Destination (Join-Path $backup 'plugin-settings.json') }
 try {
   $env:ELECTRON_RUN_AS_NODE = '1'; $env:DSH_HOME = $HarnessHome
   $nodeMajor = (& $HarnessPath --expose-internals -p 'parseInt(process.versions.node)' | Out-String).Trim()
   if ($LASTEXITCODE -ne 0 -or [int]($nodeMajor | Select-Object -Last 1) -lt 24) { throw 'This plugin requires Harness with bundled Node 24 or later.' }
+  $null = & $HarnessPath --expose-internals $cli plugin --profile desktop list 2>&1
+  if ($LASTEXITCODE -ne 0) { throw 'Desktop profile is unavailable to the bundled CLI. Use Settings > Plugins inside DeepSeek Harness, or fully close the desktop app and try the bundled installer again.' }
+  if ($CheckOnly) {
+    Write-Output ('Harness desktop plugin registration is available. Bundled Node: ' + $nodeMajor + '; target role: ' + $Role)
+    return
+  }
+  New-Item -ItemType Directory -Path $backup -Force | Out-Null
+  foreach ($name in @('package.json','pnpm-lock.yaml','cordis.patch.yml')) { $path = Join-Path $profile $name; if (Test-Path -LiteralPath $path) { Copy-Item -LiteralPath $path -Destination (Join-Path $backup $name) } }
+  if (Test-Path -LiteralPath $settingsPath) { Copy-Item -LiteralPath $settingsPath -Destination (Join-Path $backup 'plugin-settings.json') }
   New-Item -ItemType Directory -Path $stage -Force | Out-Null
   foreach ($item in @($manifest.files) + @('package.json')) { Copy-Item -LiteralPath (Join-Path $sourceRoot $item) -Destination $stage -Recurse }
   New-Item -ItemType Directory -Path (Join-Path $stage 'node_modules') | Out-Null

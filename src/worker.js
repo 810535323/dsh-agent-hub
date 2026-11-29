@@ -80,8 +80,9 @@ export class Worker {
     return Object.keys(this.adapters).map((runtime) => {
       const b = this.store.get('bindings', runtime)
       const binding = this.desktopRuntime && this.bindingChanges.has(runtime)
-      const reason = uncertain ? 'desktop-execution-requires-reconciliation' : binding ? 'desktop-session-binding' : this.runtimeErrors.get(runtime)
-      return { runtime, binding_version: b?.version || 1, session_id: b?.session_id || null, ready: b?.ready === true && !uncertain && !binding, context_reset: b?.context_reset === true, ...(reason ? { unavailable_reason: reason } : {}) }
+      const restarting = this.desktopRuntime && this.replacing
+      const reason = restarting ? 'desktop-worker-restarting' : uncertain ? 'desktop-execution-requires-reconciliation' : binding ? 'desktop-session-binding' : this.runtimeErrors.get(runtime)
+      return { runtime, binding_version: b?.version || 1, session_id: b?.session_id || null, ready: b?.ready === true && !uncertain && !binding && !restarting, context_reset: b?.context_reset === true, ...(reason ? { unavailable_reason: reason } : {}) }
     })
   }
   markUnavailable(runtime) { const b = this.store.get('bindings', runtime); if (b) this.store.put('bindings', { ...b, ready: false }) }
@@ -381,6 +382,25 @@ export class Worker {
       this.checks.set(nonce, { resolve, reject, timer, started: Date.now() })
       this.send(frame('connection.check', { nonce }))
     })
+  }
+  async prepareDesktopRestart() {
+    if (!this.desktopRuntime || this.stopped || this.replacing || this.unpairing || this.unpaired || this.revoked) throw fail('desktop-restart-unavailable')
+    const busy = () => this.running.size > 0 || this.bindingChanges.size > 0 || this.store.all('tasks').some(task => !TERMINAL.has(task.status))
+    if (busy()) throw fail('runtime-has-active-tasks')
+    this.replacing = true
+    try {
+      if (this.ws?.readyState === WebSocket.OPEN) {
+        this.announce(true)
+        // The round trip drains frames the Hub sent before seeing the unready endpoint.
+        await this.checkCommunication({ duringHandshake: true })
+      }
+      if (busy()) throw fail('runtime-has-active-tasks')
+    } catch (error) {
+      this.replacing = false
+      this.announce(true)
+      this.schedule()
+      throw error
+    }
   }
   async bindSession(runtime, sessionId) {
     if (this.unpairing || this.unpaired || this.revoked || this.replacing) throw fail('device-unpaired-or-replacing')

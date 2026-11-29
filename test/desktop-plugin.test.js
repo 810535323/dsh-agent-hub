@@ -99,6 +99,62 @@ test('loopback browser pairs, checks, selects a fixed session explicitly and unp
   assert.equal((await send(ui, '/api/unpair')).value.paired, false)
 })
 
+test('management preflight and session discovery accept minimal authenticated payloads', async t => {
+  const manager = managerFixture()
+  manager.preflight = input => {
+    assert.deepEqual(input, { hub: 'https://example.test', ca_pem: 'selected PEM' })
+    return { hub: input.hub, build: 'sha256:example', worker_types: ['codex'] }
+  }
+  manager.sessions = () => ({ sessions: [{ session_id: 'fixture', title: 'Project', cwd: 'C:/work' }], truncated: false })
+  const ui = await startDesktopUi({ manager, token })
+  t.after(ui.close)
+  const body = { hub: 'https://example.test', ca_pem: 'selected PEM' }
+  assert.equal((await send(ui, '/api/preflight', { body: { ...body, code: 'pair-code' } })).status, 400)
+  assert.equal((await send(ui, '/api/preflight', { body, authorization: 'Bearer invalid' })).status, 401)
+  assert.deepEqual((await send(ui, '/api/preflight', { body })).value,
+    { hub: body.hub, build: 'sha256:example', worker_types: ['codex'] })
+  assert.equal((await send(ui, '/api/sessions', { body: { cwd: 'arbitrary' } })).status, 400)
+  assert.equal((await send(ui, '/api/sessions')).value.sessions[0].title, 'Project')
+})
+
+test('management restart acknowledges a drained owner and refuses while work is active', { timeout: 2000 }, async t => {
+  const manager = managerFixture()
+  let blocked = true
+  manager.prepareRestart = () => {
+    if (blocked) throw Object.assign(new Error('busy'), { code: 'runtime-has-active-tasks' })
+  }
+  const stop = Promise.withResolvers()
+  const ui = await startDesktopUi({ manager, token, onRestart: stop.resolve })
+  t.after(ui.close)
+  assert.equal((await send(ui, '/api/restart', { authorization: 'Bearer invalid' })).status, 401)
+  assert.equal((await send(ui, '/api/restart')).status, 409)
+  blocked = false
+  assert.deepEqual((await send(ui, '/api/restart')).value, { restarting: true })
+  await stop.promise
+})
+
+test('management stops a drained owner even if the restart client disconnects', { timeout: 2000 }, async t => {
+  const manager = managerFixture()
+  const preparing = Promise.withResolvers()
+  const drained = Promise.withResolvers()
+  const stopped = Promise.withResolvers()
+  manager.prepareRestart = async () => { preparing.resolve(); await drained.promise }
+  const ui = await startDesktopUi({ manager, token, onRestart: stopped.resolve })
+  t.after(ui.close)
+  const req = request(ui.origin + '/api/restart', { method: 'POST', headers: {
+    origin: ui.origin, authorization: `Bearer ${token}`, 'content-type': 'application/json', 'content-length': 2,
+  } })
+  req.on('error', () => {})
+  req.end('{}')
+  await preparing.promise
+  const disconnected = new Promise(resolve => req.once('close', resolve))
+  req.destroy()
+  await disconnected
+  await send(ui, '/api/status')
+  drained.resolve()
+  await stopped.promise
+})
+
 async function connectMcp(t, runtime, extensions, overrides = {}) {
   const input = new PassThrough(), output = new PassThrough()
   const reader = createInterface({ input: output })[Symbol.asyncIterator]()
