@@ -3,12 +3,11 @@ import { randomUUID } from 'node:crypto'
 import { WebSocket, WebSocketServer } from 'ws'
 import { Store } from './store.js'
 import { Rpc } from './rpc.js'
-import { frame, parseFrame, PROTOCOL_VERSION, MAX_FRAME, MAX_WIRE_FRAME, TERMINAL, matchesTask, taskFields, resultOnly } from './protocol.js'
+import { frame, parseFrame, PROTOCOL_VERSION, MAX_FRAME, MAX_WIRE_FRAME, TERMINAL, matchesTask, taskFields, resultOnly, legacyCodexDispatch } from './protocol.js'
 import { sameSecret, now, fail, safeError, sleep, writeConfig } from './util.js'
 import { join } from 'node:path'
 import { clientTLS } from './transport.js'
 import { requestUnpair, finishUnpair } from './unpair.js'
-import { CodexDesktop } from './adapters/codex-desktop.js'
 import { DESKTOP_PROFILE, hasDesktopProfile, isDesktopRuntime } from './runtime-kind.js'
 import {
   ATTACHMENTS, ATTACHMENT_DATA, CHUNK_TYPE, AttachmentReceiver, attachmentCapabilities, peerCapabilities,
@@ -16,10 +15,10 @@ import {
 } from './attachments.js'
 
 export class Worker {
-  constructor({ dbPath, config, adapters, localPort = 9451, home, onUnpaired, codexDesktop }) {
+  constructor({ dbPath, config, adapters, localPort = 9451, home, onUnpaired }) {
     const runtimes = Object.keys(adapters)
     const desktop = runtimes.find(isDesktopRuntime)
-    if (desktop ? runtimes.length !== 1 || !hasDesktopProfile(config, desktop) : runtimes.some(runtime => runtime !== 'harness')) throw fail('harness-only-use-local-subagent')
+    if (desktop ? runtimes.length !== 1 || !hasDesktopProfile(config, desktop) : runtimes.some(runtime => runtime !== 'harness')) throw fail('worker-profile-mismatch')
     this.desktopRuntime = desktop
     this.home = home; this.onUnpaired = onUnpaired
     this.clientTLS = clientTLS(config)
@@ -29,7 +28,6 @@ export class Worker {
     this.capabilities = attachmentCapabilities(config.allow_attachment_data ?? process.env.AGENT_HUB_ATTACHMENT_DATA === '1')
     this.peerCapabilities = []
     this.attachmentReceiver = new AttachmentReceiver()
-    this.codexDesktop = new CodexDesktop(this.store, codexDesktop)
     this.running = new Set(); this.refreshing = false; this.stopped = false; this.instance = randomUUID()
     this.executions = new Set(); this.controlsApplying = new Set()
     this.bindingChanges = new Set(); this.runtimeErrors = new Map(); this.checks = new Map()
@@ -53,11 +51,14 @@ export class Worker {
   async start() {
     await new Promise((resolve, reject) => { this.server.once('error', reject); this.server.listen(this.localPort, '127.0.0.1', resolve) })
     for (const task of this.store.all('tasks').filter((t) => !TERMINAL.has(t.status))) {
-      if (this.desktopRuntime && task.status === 'accepted') {
-        this.finish(task.id, { status: 'interrupted', reason: 'worker-restarted-before-start' })
+      if (task.status === 'accepted' && (this.desktopRuntime || legacyCodexDispatch(task))) {
+        const reason = this.desktopRuntime ? 'worker-restarted-before-start' : 'legacy-codex-routing-unsupported'
+        this.finish(task.id, { status: 'interrupted', reason })
       } else {
-        this.store.put('tasks', { ...task, status: 'uncertain', reason: 'worker-restarted' })
-        this.emitState({ ...task, status: 'uncertain' })
+        const reason = this.retiredSubmission(task) ? 'legacy-codex-result-requires-review' : 'worker-restarted'
+        const recovery = { ...task, status: 'uncertain', reason }
+        this.store.put('tasks', recovery)
+        this.emitState(recovery)
       }
     }
     for (const binding of this.store.all('bindings')) this.markUnavailable(binding.id)
@@ -67,7 +68,7 @@ export class Worker {
       for (const c of this.store.all('controls').filter((c) => c.state === 'pending')) void this.applyControl(c.id)
       for (const i of this.store.all('interactions').filter((i) => !i.resolved && i.expires_at < Date.now())) {
         const t = this.store.get('tasks', i.task_id)
-        if (t && !TERMINAL.has(t.status)) {
+        if (t && !TERMINAL.has(t.status) && !this.retiredSubmission(t)) {
           Promise.resolve(i.kind === 'approval' ? this.adapters[t.runtime].decision(t, i, 'rejected') : this.adapters[t.runtime].cancel(t)).then(() => this.resolveInteraction(t.id, i.native_id)).catch(() => {})
         }
       }
@@ -112,11 +113,15 @@ export class Worker {
   async reconcileTasks(runtime, adapter) {
     for (const task of this.store.all('tasks').filter(t => t.runtime === runtime && t.status === 'uncertain')) {
       try {
-        const useDesktopBridge = !this.desktopRuntime && this.codexDesktop.submission(task)
-        const result = useDesktopBridge ? await this.codexDesktop.reconcile(task) : await adapter.reconcile(task)
+        const submission = this.retiredSubmission(task)
+        const result = submission ? submission.result : await adapter.reconcile(task)
         if (result && TERMINAL.has(result.status)) this.finish(task.id, result)
       } catch {}
     }
+  }
+  retiredSubmission(task) {
+    // Historical bridge evidence stays readable without reopening Codex logs or invoking UI automation.
+    return !this.desktopRuntime && this.store.get('codex_desktop_submissions', task.id + ':' + task.attempt_id)
   }
   connect() {
     if (this.stopped || this.unpaired || this.revoked) return
@@ -186,13 +191,14 @@ export class Worker {
       if (m.payload.runtime !== (this.desktopRuntime || 'harness') || this.desktopRuntime && !this.ready) throw fail('worker-profile-mismatch')
       const b = this.store.get('bindings', m.payload.runtime)
       const bindingMismatch = !b?.ready || b.version !== m.binding_version || b.session_id !== m.payload.session_id
-      if (bindingMismatch && !this.desktopRuntime) throw fail('binding-mismatch')
+      const retired = legacyCodexDispatch(m.payload)
+      if (bindingMismatch && !this.desktopRuntime && !retired) throw fail('binding-mismatch')
+      const rejection = retired ? 'legacy-codex-routing-unsupported' : bindingMismatch ? 'binding-changed-before-start' : null
       if (task && !matchesTask(task, m)) throw fail('task-mismatch')
       this.store.transaction(() => {
         if (!task) {
-          task = { id: m.task_id, attempt_id: m.attempt_id, binding_version: m.binding_version, runtime: m.payload.runtime, session_id: m.payload.session_id, prompt: m.payload.prompt, status: 'accepted', created_at: now(),
-            ...(m.payload.codex_call ? { codex_call: m.payload.codex_call, codex_request: m.payload.codex_request } : {}) }
-          try { if (!bindingMismatch) Object.assign(task, this.receiveDispatchAttachments(m)) }
+          task = { id: m.task_id, attempt_id: m.attempt_id, binding_version: m.binding_version, runtime: m.payload.runtime, session_id: m.payload.session_id, prompt: m.payload.prompt, status: 'accepted', created_at: now() }
+          try { if (!rejection) Object.assign(task, this.receiveDispatchAttachments(m)) }
           catch (error) {
             this.attachmentReceiver.reset()
             const code = ack.payload.attachment_error = attachmentError(error)
@@ -201,9 +207,9 @@ export class Worker {
             // Reconnect can deliver the rejection even if the dispatch ACK was lost.
             this.store.enqueue(frame('task.result', result, taskFields(task)))
           }
-          if (bindingMismatch) {
+          if (rejection) {
             this.attachmentReceiver.reset()
-            const result = resultOnly({ status: 'interrupted', reason: 'binding-changed-before-start' })
+            const result = resultOnly({ status: 'interrupted', reason: rejection })
             task = { ...task, status: result.status, result, finished_at: now() }
             this.store.enqueue(frame('task.result', result, taskFields(task)))
           }
@@ -256,16 +262,13 @@ export class Worker {
     const t = this.store.get('tasks', c.task_id); if (!t) return
     this.controlsApplying.add(id)
     try {
+      if (!TERMINAL.has(t.status) && this.retiredSubmission(t)) {
+        this.store.put('controls', { ...c, state: 'requires-local-action', reason: 'legacy-codex-routing-unsupported' })
+        return
+      }
       if (c.type === 'task.cancel') {
         if (!TERMINAL.has(t.status)) {
-          if (t.status !== 'accepted') {
-            const cancellation = !this.desktopRuntime && this.codexDesktop.cancel(t)
-            if (cancellation === 'requires-local-stop') {
-              this.store.put('controls', { ...c, state: 'requires-local-action', reason: 'codex-desktop-stop-in-app' })
-              return
-            }
-            if (!cancellation) await this.adapters[t.runtime].cancel(t)
-          }
+          if (t.status !== 'accepted') await this.adapters[t.runtime].cancel(t)
           if (t.status === 'accepted') this.finish(t.id, { status: 'cancelled' })
         }
       } else if (!TERMINAL.has(t.status)) {
@@ -337,7 +340,7 @@ export class Worker {
     for (const [runtime, adapter] of Object.entries(this.adapters)) {
       if (this.running.has(runtime) || this.bindingChanges.has(runtime) || !this.store.get('bindings', runtime)?.ready) continue
       if (this.desktopRuntime && this.refreshingRuntimes.has(runtime)) continue
-      if (this.store.all('tasks').some((t) => t.runtime === runtime && t.status === 'uncertain')) continue
+      if (this.store.all('tasks').some((t) => t.runtime === runtime && t.status === 'uncertain' && !this.retiredSubmission(t))) continue
       const task = this.store.all('tasks').find((t) => t.runtime === runtime && t.status === 'accepted')
       if (!task) continue
       this.running.add(runtime); this.update(task.id, { status: 'starting' })
@@ -347,7 +350,7 @@ export class Worker {
       }
       const execute = () => this.desktopRuntime
         ? adapter.run({ ...task, prompt: '【Agent Hub task=' + task.id + '】\n' + task.prompt + attachmentPrompt(task) }, hooks)
-        : this.codexDesktop.run(task, hooks).then(result => result ?? adapter.run(task, hooks))
+        : adapter.run(task, hooks)
       const execution = Promise.resolve().then(execute).then((result) => this.finish(task.id, result)).catch((e) => {
         this.update(task.id, { status: 'uncertain', reason: safeError(e) })
       }).finally(() => { this.running.delete(runtime); this.executions.delete(execution); this.schedule() })
@@ -473,7 +476,6 @@ export class Worker {
   close() { return this.closing ??= this.closeOnce() }
   async closeOnce() {
     this.stopped = true; clearInterval(this.timer); clearTimeout(this.reconnectTimer)
-    this.codexDesktop.close()
     this.ws?.terminate(); this.harnessSocket?.terminate()
     for (const check of this.checks.values()) { clearTimeout(check.timer); check.reject(fail('worker-stopped')) }; this.checks.clear()
     for (const adapter of Object.values(this.adapters)) await adapter.close?.()

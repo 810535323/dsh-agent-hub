@@ -18,7 +18,7 @@ export function dataHome({ userHome = homedir(), env = process.env } = {}) {
 }
 
 export function workerHome(kind, { userHome = homedir(), env = process.env } = {}) {
-  if (kind !== 'harness') throw fail('harness-only-use-local-subagent')
+  if (kind !== 'harness') throw fail('unsupported-worker-profile')
   const scoped = env.AGENT_HUB_HARNESS_WORKER_HOME
   if (scoped) return resolve(scoped)
   const target = join(dataHome({ userHome, env }), 'worker')

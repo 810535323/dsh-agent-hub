@@ -281,7 +281,7 @@ test('hub records a bad output checksum without publishing bytes or discarding t
   await until(() => worker.store.pending().length === 0)
 })
 
-test('Codex continuation uses the original input snapshot in the actual execution task', async (t) => {
+test('a direct task uses a dispatch-time input snapshot', async (t) => {
   const { dir, hub, url, endpoint, enrollment } = await setup(t)
   const adapter = new FakeAdapter()
   const worker = await new Worker({
@@ -293,23 +293,15 @@ test('Codex continuation uses the original input snapshot in the actual executio
   await until(() => hub.listDevices('master')[0]?.endpoints[0]?.ready)
   const input = join(dir, 'input.txt')
   writeFileSync(input, 'original bytes')
-  const search = hub.dispatch('master', {
-    endpoint_id: endpoint, prompt: 'continue the notes', codex: { mode: 'continue' },
+  const task = hub.dispatch('master', {
+    endpoint_id: endpoint, prompt: 'review the notes',
     attachments: ['input.txt'], return_attachments: true,
   })
-  const lookup = await until(() => adapter.runs[0])
-  assert.equal(lookup.input_attachments, undefined)
-  assert.equal(lookup.output_dir, undefined)
   writeFileSync(input, 'changed bytes')
-  adapter.finish(search.id, {
-    status: 'completed', answer: JSON.stringify({
-      codex_session_search: { available: true, candidates: [{ session_id: randomUUID(), title: 'notes', cwd: dir, state: 'idle' }] },
-    }),
-  })
-  const execute = await until(() => adapter.runs[1])
+  const execute = await until(() => adapter.runs[0])
   assert.equal(readFileSync(execute.input_attachments[0].path, 'utf8'), 'original bytes')
   assert.ok(execute.output_dir.includes(execute.id))
-  assert.equal(hub.task('master', search.id).codex_resolution.task_id, execute.id)
+  assert.equal(execute.id, task.id)
   adapter.finish(execute.id)
   await until(() => hub.task('master', execute.id).result)
 })

@@ -10,6 +10,8 @@
 
 旧混合 Worker 在取得本地进程租约后，先检查账本。若旧 Codex 任务未结束则阻止迁移，明确要求核查，不新建替代 Worker 或重跑。无未结束旧任务时，将原配置备份到同目录的 `legacy-runtime-config.json`，只启用 Harness；保留设备标识、token、Harness Session、任务和回执，旧 Codex Session 记录只读保留并禁用入口。旧 Codex-only 目录不会自动接管。
 
+升级 DSH 主机与从机后，按已绑定的 Harness、Codex 或 Antigravity 入口直接派发。旧转调任务记录仍可查询。升级时先结束旧任务。已经提交到旧桌面桥接且缺少结束证据的任务标为待核查，可在原 Codex 会话确认实际状态。
+
 主机可在短暂 WSS 重连后继续接收已开始任务结果；不得为升级主动取消用户任务。升级前后核对原 task/attempt/Session，不派发测试任务到真实用户设备，不发送真实微信测试消息。
 
 旧独立启动器不再生成。对当前 Harness Worker 绑定存在的旧 Agent Hub 启动登记，在插件取得租约后清理，避免与插件重复争抢。其他目录和 Codex 自身启动设置不改动。旧独立 Worker 仍运行时页面会显示外部 Worker，需要正常停止原服务后再由插件托管。

@@ -2,13 +2,13 @@
 
 [简体中文](ARCHITECTURE.md)
 
-WeChat reaches the main Harness Agent through DSH-IM. The Hub dispatches through each worker's outbound WSS connection. Harness workers use a fixed Session and can call local subagents. Codex and Antigravity workers use their fixed native conversations. Results queue durably until the idle main Agent summarizes them for a single WeChat report. See [desktop worker pairing and execution](DESKTOP-WORKERS.en.md).
+WeChat reaches the main Harness Agent through DSH-IM. The Hub dispatches directly to the selected Harness, Codex or Antigravity worker through its outbound WSS connection and uses its bound native session. Results queue durably until the idle main Agent summarizes them for a single WeChat report. See [desktop worker pairing and execution](DESKTOP-WORKERS.en.md).
 
 ## Execution and recovery
 
 Each device exposes one Harness endpoint with one persistent Session. Work is serial within that Session and concurrent across devices. A confirmed missing Session can be recreated and its reset reported. Temporary access, authentication and runtime errors do not create replacements.
 
-The Hub rejects offline dispatch immediately. An accepted task is saved before transmission; the worker saves acceptance before acknowledging it. Task ID, attempt ID, binding generation, native Session and native turn correlate all execution and results. A local sub agent must be awaited and summarized by the parent Harness; its own completion cannot finish the parent task. Native turn completion and verified user-goal achievement remain separate concepts.
+The Hub rejects offline dispatch immediately. An accepted task is saved before transmission; the worker saves acceptance before acknowledging it. Task ID, attempt ID, binding generation, native session and native turn correlate execution and results. Native turn completion and verified user-goal achievement remain separate concepts.
 
 Both sides use SQLite transactions for tasks, messages and receipts. Explicit durable result acknowledgement stops retransmission and is retained for audit. A running worker may continue during disconnection and reconcile on reconnect. An unstarted task whose acceptance cannot be confirmed does not silently execute later. After a crash at a potentially submitted native turn, recovery first checks exact native evidence; unresolved cases become uncertain and are never blindly rerun.
 

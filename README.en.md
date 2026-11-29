@@ -13,7 +13,6 @@ flowchart LR
   MAIN <--> HUB[Hub]
   HUB <-->|Outbound WSS| WORKER[Worker Harness plugin]
   WORKER <--> SESSION[Persistent Harness Session]
-  SESSION --> SUB[Local sub agent, optionally Codex]
   HUB <-->|WSS| CODEX[Codex worker · fixed Thread]
   HUB <-->|WSS| AGY[Antigravity worker · fixed ACP session]
 ```
@@ -22,7 +21,7 @@ flowchart LR
 - Settings page for pairing codes, device status, communication checks, Session binding and unpairing.
 - Serial execution per Session and concurrent execution across devices, with durable receipts and reconnect reconciliation.
 - Separate records for result receipt, main-AI summarization and WeChat delivery; results wait durably while the main Session is busy.
-- Models, credentials and permissions are local to each worker. A Harness worker can optionally [delegate to local Codex](docs/CODEX.en.md).
+- Each worker uses its own models, credentials and permissions.
 
 ## Quick start
 
@@ -44,7 +43,7 @@ Direct IP connections use HTTPS/WSS without a domain; the certificate SAN must m
 
 ## Tasks and notifications
 
-The main Agent uses `agent_hub_devices`, `agent_hub_dispatch`, `agent_hub_task` and `agent_hub_cancel`. Dispatch returns a task ID immediately and rejects offline devices. A dedicated Session is created once, reused across tasks and restarts, and replaced only after confirmed absence.
+The main Agent lists endpoints with `agent_hub_devices` and dispatches to the selected runtime's fixed session with `agent_hub_dispatch`. Dispatch returns a task ID immediately and rejects offline devices. Use `agent_hub_tasks_search` to find records by keyword, task ID or fixed session, `agent_hub_task` for status and results, and `agent_hub_cancel` to request cancellation.
 
 Results remain in a durable queue until the main Session becomes idle. The plugin requests a summary for the exact task and result revision, saves the main AI’s completed answer, then sends one consolidated WeChat report. It never sends the worker answer first. An unavailable main Session or failed summary leaves the report visible for investigation. Delivery retries reuse the saved summary; ambiguous delivery is not blindly retried. The main Agent can still query `agent_hub_pending_reports` for follow-up.
 

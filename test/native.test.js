@@ -118,20 +118,21 @@ test('remote approval requires exact operation and waits for the real native use
   } finally { coordinator.close(); hub.store.close() }
 })
 
-test('local sub agent events cannot finish the remote task; only parent Harness final answer is returned', async () => {
+test('only the bound Harness Session can complete the task, with no cross-runtime execution instructions', async () => {
   const ctx = new FakeHarnessContext(), host = new HarnessHost(ctx)
-  const parent = ctx.makeSession('parent'), child = ctx.makeSession('local-codex-subagent')
+  const parent = ctx.makeSession('parent'), other = ctx.makeSession('different-session')
   let settled = false
   try {
-    const done = host.run({ id: 'delegated', runtime: 'harness', session_id: parent.id, prompt: '请用 Codex 完成并核查' }).then(r => { settled = true; return r })
+    const done = host.run({ id: 'bound', runtime: 'harness', session_id: parent.id, prompt: '检查 Codex 项目文档' }).then(r => { settled = true; return r })
     await until(() => ctx.submitted)
-    assert.match(ctx.submitted.message.content[0].text, /sub agent/)
+    assert.match(ctx.submitted.message.content[0].text, /检查 Codex 项目文档/)
+    assert.doesNotMatch(ctx.submitted.message.content[0].text, /sub agent|调用 Codex/)
     ctx.event(parent.id, 'turn/start', { turn: 4 })
     ctx.event(parent.id, 'user/message', { turn: 4, source: ctx.submitted.message.source, content: ctx.submitted.message.content })
-    ctx.event(child.id, 'assistant/message', { turn: 4, step: 0, message: { content: [{ type: 'text', text: 'PRIVATE CHILD OUTPUT' }] } })
-    ctx.event(child.id, 'turn/end', { turn: 4, reason: 'completed' })
+    ctx.event(other.id, 'assistant/message', { turn: 4, step: 0, message: { content: [{ type: 'text', text: 'PRIVATE OTHER OUTPUT' }] } })
+    ctx.event(other.id, 'turn/end', { turn: 4, reason: 'completed' })
     await new Promise(r => setImmediate(r)); assert.equal(settled, false)
-    ctx.event(parent.id, 'assistant/message', { turn: 4, step: 1, message: { content: [{ type: 'text', text: 'Codex 子任务已结束，验证通过，产物保存在本机。' }] } })
+    ctx.event(parent.id, 'assistant/message', { turn: 4, step: 1, message: { content: [{ type: 'text', text: '文档检查完成，验证通过。' }] } })
     ctx.event(parent.id, 'turn/end', { turn: 4, reason: 'completed' })
     const result = await done
     assert.equal(result.status, 'completed'); assert.equal(JSON.stringify(result).includes('PRIVATE'), false)

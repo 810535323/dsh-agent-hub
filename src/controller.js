@@ -31,7 +31,7 @@ export class PluginController {
   replaceWorker(input) {
     return this.run(async () => {
       if (this.settings.role !== 'harness') throw fail('worker-role-required')
-      if (input.runtimes && (input.runtimes.length !== 1 || input.runtimes[0] !== 'harness')) throw fail('harness-only-use-local-subagent')
+      if (input.runtimes && (input.runtimes.length !== 1 || input.runtimes[0] !== 'harness')) throw fail('unsupported-worker-profile')
       input = { ...input, runtimes: ['harness'] }
       if (this.busy()) throw fail('runtime-has-active-tasks')
       const previousHome = this.settings.workerHome
@@ -171,7 +171,7 @@ export class PluginController {
     if (method === 'worker.check' || method === 'worker.session.bind') {
       if (this.settings.role !== 'harness') throw fail('worker-role-required')
       const worker = this.worker?.worker
-      if (input.runtime && input.runtime !== 'harness') throw fail('harness-only-use-local-subagent')
+      if (input.runtime && input.runtime !== 'harness') throw fail('unsupported-worker-profile')
       input = { ...input, runtime: 'harness' }
       if (worker) return method === 'worker.check' ? worker.checkCommunication() : worker.bindSession('harness', input.session_id)
       return workerControl(this.settings.workerHome, method === 'worker.check' ? 'communication.check' : 'session.bind', input)

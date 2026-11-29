@@ -19,7 +19,7 @@ const configPath = join(home, 'config.json')
 const load = () => JSON.parse(readFileSync(configPath, 'utf8'))
 async function runWorker() { throw fail('start-harness-plugin-instead-of-standalone-worker') }
 async function main() {
-  if ((args.runtime && args.runtime !== 'harness') || (args.runtimes && args.runtimes !== 'harness') || args.codex) throw fail('harness-only-use-local-subagent')
+  if ((args.runtime && args.runtime !== 'harness') || (args.runtimes && args.runtimes !== 'harness') || args.codex) throw fail('unsupported-worker-profile')
   if (command === 'paths') { const owner = workerOwner(home); console.log(JSON.stringify({ distribution: distribution().kind, runtime: 'harness', home, worker_owner: owner ? { kind: owner.kind, pid: owner.pid } : null })); return }
   if (command === 'doctor') {
     const installed = existsSync(configPath) ? load() : {}

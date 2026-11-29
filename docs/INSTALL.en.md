@@ -45,7 +45,7 @@ The plugin connects when Harness opens and stops when Harness exits. No separate
 
 The pending-results panel shows waiting for main-AI summary, summarizing, summary failure and independent WeChat delivery states. Results are saved first and wait while the main Session is busy. The plugin sends only the main AI’s completed summary. Delivery retries reuse that saved summary; ambiguous sends are retained without automatic retry. Updating the Hub alone enables this behavior; the worker protocol and existing pairings are unchanged.
 
-For Codex work, ask the remote Harness to invoke its locally configured Codex sub agent, wait for it and summarize verified evidence. This plugin does not install Codex, manage its Threads or approve its operations. Missing local sub-agent support must be reported honestly.
+For Codex or Antigravity work, install and pair the corresponding worker plugin and bind its fixed session. Ask the main Agent to dispatch directly to that runtime's endpoint from the device list. See the [desktop worker installation guide](DESKTOP-WORKERS.en.md).
 
 ## Unpairing and CLI assistance
 

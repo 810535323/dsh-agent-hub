@@ -29,6 +29,10 @@ export function taskFields(task) {
 export function matchesTask(task, m) {
   return task && task.id === m.task_id && task.attempt_id === m.attempt_id && task.binding_version === m.binding_version
 }
+export function legacyCodexDispatch(payload) {
+  return payload.codex_call !== undefined || payload.codex_request !== undefined ||
+    (payload.runtime === 'harness' && typeof payload.prompt === 'string' && payload.prompt.startsWith('【Codex 调用策略】\n通过当前机器的 Harness '))
+}
 export function resultOnly(value = {}) {
   const status = TERMINAL.has(value.status) ? value.status : 'failed'
   const result = { status, business_outcome: 'unassessed', answer: typeof value.answer === 'string' ? value.answer.slice(0, 32768) : '', verification: [], artifacts: [] }

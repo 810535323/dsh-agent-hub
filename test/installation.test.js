@@ -18,7 +18,7 @@ test('stable install names reuse existing Harness data in place and never adopt 
   assert.equal(dataHome(options), join(userHome, '.dsh/agent-hub-v2'))
   writeConfig(join(legacy, 'config.json'), { runtimes: ['codex'], token: 'keep-private' })
   assert.notEqual(workerHome('harness', options), legacy)
-  assert.throws(() => workerHome('codex', options), /harness-only/)
+  assert.throws(() => workerHome('codex', options), /unsupported-worker-profile/)
   writeConfig(join(legacy, 'config.json'), { runtimes: ['harness', 'codex'], token: 'keep-private' })
   assert.equal(workerHome('harness', options), legacy)
   assert.equal(JSON.parse(readFileSync(join(legacy, 'config.json'))).token, 'keep-private')
@@ -36,7 +36,7 @@ async function fixture(t) {
 
 test('pairing defaults to Harness; a direct Codex request does not consume the code', async t => {
   const { dir, home, hub, input } = await fixture(t), code = hub.createPair('main').code
-  await assert.rejects(pairWorker(join(dir, 'other'), { ...input, code, runtimes: ['codex'] }), /harness-only/)
+  await assert.rejects(pairWorker(join(dir, 'other'), { ...input, code, runtimes: ['codex'] }), /unsupported-worker-profile/)
   await pairWorker(join(dir, 'other'), { ...input, code })
   assert.deepEqual(JSON.parse(readFileSync(join(home, 'config.json'))).runtimes, ['harness'])
 })
@@ -86,7 +86,7 @@ test('Hub hides and rejects retired Codex endpoints but preserves their historic
   const old = { id: config.device_id + ':codex', device_id: config.device_id, runtime: 'codex', ready: true, session_id: 'old', binding_version: 1 }
   hub.store.put('endpoints', old)
   assert.equal(hub.listDevices('main')[0].endpoints.length, 0)
-  assert.throws(() => hub.dispatch('main', { endpoint_id: old.id, prompt: 'use Codex' }), /harness-only/)
+  assert.throws(() => hub.dispatch('main', { endpoint_id: old.id, prompt: 'use Codex' }), /worker-profile-mismatch/)
   assert.deepEqual(hub.store.get('endpoints', old.id), old)
   assert.equal(hub.store.all('tasks').length, 0)
 })

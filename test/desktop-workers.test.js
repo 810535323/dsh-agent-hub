@@ -103,7 +103,7 @@ test('dispatches through each native adapter and persists only its final result 
     assert.equal(done.result.answer, answer)
     assert.ok(done.native_turn_id)
     assert.equal(hub.store.get('mailbox', job.id).state, 'pending')
-    assert.equal(hub.codex.searchTasks('master', { session_id: binding.session_id })[0].id, job.id)
+    assert.equal(hub.searchTasks('master', { session_id: binding.session_id })[0].id, job.id)
     if (runtime === 'antigravity') {
       const questionJob = hub.dispatch('master', { endpoint_id: device.id + ':' + runtime, prompt: 'multiple answers' })
       const question = await until(() => hub.store.all('interactions').find(i => i.task_id === questionJob.id))

@@ -11,7 +11,6 @@ flowchart LR
   MAIN <--> HUB[Hub]
   HUB <-->|从机主动连接 WSS| WORKER[从机 Harness 插件]
   WORKER <--> SESSION[固定 Harness Session]
-  SESSION --> SUB[本地 sub agent：按需调用 Codex]
   HUB <-->|WSS| CODEX[Codex 从机 · 固定 Thread]
   HUB <-->|WSS| AGY[Antigravity 从机 · 固定 ACP 会话]
 ```
@@ -21,7 +20,6 @@ flowchart LR
 - 同一会话串行、不同设备并行；断线后对账，持久回执确认后才停止重传。
 - 执行结果、主机 AI 总结和微信投递分别保存；主会话忙碌时持久排队，空闲后总结并推送。
 - 从机保留自己的模型、凭据和权限。Codex 和 Antigravity 插件各管理一个固定会话，适用于没有安装 DSH 的从机。[桌面从机架构及安装](docs/DESKTOP-WORKERS.md)
-- 选择 Harness 从机时，仍可由该机器的 Harness 调用本机 Codex 子 Agent，并按任务需要检索历史会话。
 
 ## 快速开始
 
@@ -43,7 +41,7 @@ IP 直连支持 HTTPS/WSS，不需要域名；证书 SAN 必须匹配该 IP。�
 
 ## 任务与通知
 
-主 Agent 使用 `agent_hub_devices`、`agent_hub_dispatch`、`agent_hub_task`、`agent_hub_cancel`。派发立即返回任务编号，离线设备直接拒绝。固定会话首次创建，后续任务和重启复用；仅明确不存在时重建。
+主 Agent 用 `agent_hub_devices` 查看入口，再用 `agent_hub_dispatch` 向所选运行时的固定会话派发。派发立即返回任务编号，离线设备直接拒绝。用 `agent_hub_tasks_search` 按关键词、任务编号或固定会话查找记录，用 `agent_hub_task` 查状态和结果，用 `agent_hub_cancel` 请求取消。
 
 任务结果到达后，先保存在“待处理任务结果”中。主会话空闲时，插件提交与任务及结果修订号对应的总结请求；只在主机 AI 明确完成后保存总结，并统一推送一次微信，不先发从机原文。总结失败或主会话不可用时保留待处理状态；投递重试复用已保存的总结，发送结果不明时待核查、不自动重发。主 Agent 仍可通过 `agent_hub_pending_reports` 补查结果。
 
@@ -69,7 +67,7 @@ IP 直连支持 HTTPS/WSS，不需要域名；证书 SAN 必须匹配该 IP。�
 - [安装、配对与解绑](docs/INSTALL.md) · [Installation](docs/INSTALL.en.md)
 - [架构、恢复与隐私](docs/ARCHITECTURE.md) · [Architecture](docs/ARCHITECTURE.en.md)
 - [部署与迁移](docs/DEPLOY.md) · [Deployment](docs/DEPLOY.en.md)
-- [Codex 调用选择与会话续写](docs/CODEX.md) · [Codex routing](docs/CODEX.en.md)
+- [Codex、Antigravity 从机](docs/DESKTOP-WORKERS.md) · [Desktop workers](docs/DESKTOP-WORKERS.en.md)
 - [开发与 DSH 插件规范](CONTRIBUTING.md) · [安全报告](SECURITY.md)
 
 ```sh

@@ -17,7 +17,7 @@ export function deploymentDefaults() {
   return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {}
 }
 export async function pairWorker(home, input) {
-  if (input.runtimes && (input.runtimes.length !== 1 || input.runtimes[0] !== 'harness')) throw fail('harness-only-use-local-subagent')
+  if (input.runtimes && (input.runtimes.length !== 1 || input.runtimes[0] !== 'harness')) throw fail('unsupported-worker-profile')
   input = { ...input, runtimes: ['harness'] }
   const owner = workerOwner(home)
   if (owner) {

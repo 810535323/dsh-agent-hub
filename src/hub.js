@@ -5,12 +5,12 @@ import { randomUUID } from 'node:crypto'
 import { dirname, join, resolve } from 'node:path'
 import { WebSocketServer, WebSocket } from 'ws'
 import { Store } from './store.js'
-import { frame, parseFrame, VERSION, PROTOCOL_VERSION, MAX_FRAME, MAX_WIRE_FRAME, matchesTask, taskFields, TERMINAL, resultOnly } from './protocol.js'
+import { frame, parseFrame, VERSION, PROTOCOL_VERSION, MAX_FRAME, MAX_WIRE_FRAME, matchesTask, taskFields, TERMINAL, resultOnly, legacyCodexDispatch } from './protocol.js'
 import { secret, digest, sameSecret, fail, now, requireText } from './util.js'
 import { isLoopback } from './transport.js'
 import { serveRelease } from './releases.js'
 import { ensureTaskNotice } from './reports.js'
-import { CodexRouting } from './codex-routing.js'
+import { searchTasks } from './task-search.js'
 import { DESKTOP_PROFILE, DESKTOP_RUNTIMES, deviceRuntime, isDesktopRuntime } from './runtime-kind.js'
 import {
   ATTACHMENTS, ATTACHMENT_DATA, CHUNK_TYPE, AttachmentReceiver, attachmentCapabilities, peerCapabilities,
@@ -42,7 +42,6 @@ export class Hub {
     this.attachmentDir = resolve(attachmentDir); this.attachmentSourceDir = resolve(attachmentSourceDir)
     this.capabilities = attachmentCapabilities(allowAttachmentData)
     this.allowInsecure = allowInsecure; this.onMailbox = onMailbox; this.connections = new Map()
-    this.codex = new CodexRouting(this)
     for (const task of this.store.all('tasks').filter((t) => !TERMINAL.has(t.status))) {
       this.store.put('tasks', { ...task, status: 'uncertain', connection_lost: true, reason: 'hub-restarted-awaiting-worker' })
     }
@@ -61,7 +60,7 @@ export class Hub {
     this.timer.unref()
     return this
   }
-  notify() { try { this.codex.tick(); Promise.resolve(this.onMailbox()).catch(() => {}) } catch {} }
+  notify() { try { Promise.resolve(this.onMailbox()).catch(() => {}) } catch {} }
   bindMaster({ session_id, bot_id, target_id }) {
     for (const [k, v] of Object.entries({ session_id, bot_id, target_id })) requireText(v, k, 256)
     return this.store.put('masters', { id: session_id, session_id, bot_id, target_id })
@@ -111,58 +110,57 @@ export class Hub {
     return receipt
   }
   isOnline(id) { const c = this.connections.get(id); return !!c && c.ready && c.ws.readyState === WebSocket.OPEN && Date.now() - c.lastSeen < 45000 }
-  dispatch(masterId, input) {
-    const endpoint = this.store.get('endpoints', input.endpoint_id)
-    const device = endpoint && this.store.get('devices', endpoint.device_id)
-    if (device && device.master_id === masterId && !device.revoked_at && isDesktopRuntime(deviceRuntime(device))) {
-      if (input.codex !== undefined) throw fail('desktop-runtime-uses-fixed-session')
-      return this.dispatchTask(masterId, input)
-    }
-    return this.codex.dispatch(masterId, input)
-  }
-  dispatchTask(masterId, { endpoint_id, prompt, attachments = [], return_attachments = false }, { metadata = {}, onPersist, inheritAttachments } = {}) {
-    requireText(prompt, 'prompt', 65536)
-    const endpoint = this.store.get('endpoints', endpoint_id)
+  ownedEndpoint(masterId, id) {
+    const endpoint = this.store.get('endpoints', id)
     const device = endpoint && this.store.get('devices', endpoint.device_id)
     if (!device || device.revoked_at || device.master_id !== masterId) throw fail('unknown-endpoint')
-    if (endpoint.runtime !== deviceRuntime(device)) throw fail('harness-only-use-local-subagent')
+    if (endpoint.runtime !== deviceRuntime(device)) throw fail('worker-profile-mismatch')
+    return { endpoint, device }
+  }
+  dispatch(masterId, { endpoint_id, prompt, attachments = [], return_attachments = false, codex }) {
+    requireText(prompt, 'prompt', 65536)
+    const { endpoint, device } = this.ownedEndpoint(masterId, endpoint_id)
+    if (codex !== undefined || legacyCodexDispatch({ runtime: endpoint.runtime, prompt })) throw fail('legacy-codex-routing-unsupported')
     if (!this.isOnline(device.id) || !endpoint.ready) throw fail('offline')
     if (!Array.isArray(attachments) || typeof return_attachments !== 'boolean') throw fail('attachment-manifest')
     const connection = this.connections.get(device.id)
     const supported = connection.capabilities?.includes(ATTACHMENTS)
     const allowData = connection.capabilities?.includes(ATTACHMENT_DATA) && this.capabilities.includes(ATTACHMENT_DATA)
-    const requested = attachments.length || return_attachments || inheritAttachments?.input_attachments?.length || inheritAttachments?.return_attachments
+    const requested = attachments.length || return_attachments
     const task = {
       id: 'task_' + randomUUID(), attempt_id: randomUUID(), master_id: masterId, device_id: device.id,
       endpoint_id, runtime: endpoint.runtime, session_id: endpoint.session_id, binding_version: endpoint.binding_version,
-      prompt, status: 'dispatched', created_at: now(), business_outcome: 'unassessed', ...metadata,
+      prompt, status: 'dispatched', created_at: now(), business_outcome: 'unassessed',
     }
-    if ((requested && !supported) || inheritAttachments?.attachment_status === 'unsupported-peer') task.attachment_status = 'unsupported-peer'
+    if (requested && !supported) task.attachment_status = 'unsupported-peer'
     if (requested && supported) {
       const options = { allowData }
-      const bundle = inheritAttachments?.input_attachments?.length
-        ? readPublishedBundle(this.attachmentDir, inheritAttachments.id, 'inputs', inheritAttachments.input_attachments, options)
-        : readAttachmentSources(this.attachmentSourceDir, attachments, options)
+      const bundle = readAttachmentSources(this.attachmentSourceDir, attachments, options)
       if (bundle.manifest.length) {
         publishBundle(this.attachmentDir, task.id, 'inputs', bundle, options)
         task.input_attachments = bundle.manifest
       }
-      if (return_attachments || inheritAttachments?.return_attachments) task.return_attachments = true
+      if (return_attachments) task.return_attachments = true
     }
     this.store.transaction(() => {
       this.store.put('tasks', task)
-      const codex = ['search', 'resume'].includes(task.codex_call?.mode)
-        ? { codex_call: task.codex_call, ...(task.codex_call.mode === 'resume' ? { codex_request: task.request_prompt } : {}) }
-        : {}
       this.store.enqueue(frame('task.dispatch', {
-        runtime: task.runtime, session_id: task.session_id, prompt, ...codex,
-        ...(task.input_attachments && !task.codex_call?.continue_after_search ? { attachments: task.input_attachments } : {}),
-        ...(task.return_attachments && task.codex_call?.mode !== 'search' ? { return_attachments: true } : {}),
+        runtime: task.runtime, session_id: task.session_id, prompt,
+        ...(task.input_attachments ? { attachments: task.input_attachments } : {}),
+        ...(task.return_attachments ? { return_attachments: true } : {}),
       }, taskFields(task)))
-      onPersist?.(task)
     })
     this.flush(connection)
     return this.publicTask(task)
+  }
+  searchTasks(masterId, options = {}) {
+    const { endpoint_id, task_id } = options
+    if (endpoint_id) this.ownedEndpoint(masterId, endpoint_id)
+    if (task_id) {
+      const task = this.task(masterId, task_id)
+      if (endpoint_id && task.endpoint_id !== endpoint_id) throw fail('unknown-task')
+    }
+    return searchTasks(this.store.all('tasks').filter(task => task.master_id === masterId), options)
   }
   publicTask(task) { const { prompt, request_prompt, ...safe } = task; return safe }
   task(masterId, id) {
@@ -173,7 +171,6 @@ export class Hub {
   cancel(masterId, id) {
     const task = this.store.get('tasks', id)
     if (!task || task.master_id !== masterId) throw fail('unknown-task')
-    if (task.codex_resolution?.state === 'continued') return this.cancel(masterId, task.codex_resolution.task_id)
     if (TERMINAL.has(task.status)) return this.publicTask(task)
     task.cancel_requested = true
     this.store.transaction(() => { this.store.put('tasks', task); this.store.enqueue(frame('task.cancel', {}, taskFields(task))) })
@@ -240,7 +237,7 @@ export class Hub {
           const id = c.device.id + ':' + e.runtime
           const previous = this.store.get('endpoints', id)
           if (previous && (e.binding_version < previous.binding_version || (e.binding_version === previous.binding_version && previous.session_id && previous.session_id !== e.session_id))) throw fail('stale-binding')
-          this.store.put('endpoints', { id, device_id: c.device.id, runtime: e.runtime, session_id: e.session_id || null, binding_version: e.binding_version, ready: e.runtime === allowedRuntime && e.ready === true, context_reset: e.context_reset === true, unavailable_reason: e.runtime !== allowedRuntime ? 'harness-only-use-local-subagent' : typeof e.unavailable_reason === 'string' && /^[a-zA-Z0-9_/-]{1,100}$/.test(e.unavailable_reason) ? e.unavailable_reason : null })
+          this.store.put('endpoints', { id, device_id: c.device.id, runtime: e.runtime, session_id: e.session_id || null, binding_version: e.binding_version, ready: e.runtime === allowedRuntime && e.ready === true, context_reset: e.context_reset === true, unavailable_reason: e.runtime !== allowedRuntime ? 'worker-profile-mismatch' : typeof e.unavailable_reason === 'string' && /^[a-zA-Z0-9_/-]{1,100}$/.test(e.unavailable_reason) ? e.unavailable_reason : null })
         }
       })
       c.ready = true; c.ws.send(JSON.stringify(frame('hello.ready', { protocol_version: PROTOCOL_VERSION, capabilities: this.capabilities, ...(desktop ? { worker_profile: DESKTOP_PROFILE, runtime: allowedRuntime } : {}) })))
@@ -262,7 +259,7 @@ export class Hub {
     const task = this.store.get('tasks', m.task_id)
     if (!matchesTask(task, m) || task.device_id !== c.device.id) throw fail('task-mismatch')
     if (m.type === CHUNK_TYPE) {
-      if (task.return_attachments && task.codex_call?.mode !== 'search' && !TERMINAL.has(task.status) && c.capabilities.includes(ATTACHMENTS)) {
+      if (task.return_attachments && !TERMINAL.has(task.status) && c.capabilities.includes(ATTACHMENTS)) {
         c.attachments.push(m, attachmentBytes(task.input_attachments))
       }
       return
@@ -297,7 +294,7 @@ export class Hub {
         }
       } else if (m.type === 'task.result') {
         if (!TERMINAL.has(task.status)) {
-          const result = this.codex.normalizeResult(task, resultOnly(m.payload))
+          const result = resultOnly(m.payload)
           result.artifacts = result.artifacts.map((a) => ({ ...a, device_id: task.device_id }))
           this.receiveResultAttachments(c, task, m, result, ack)
           this.persistResult(task, result, m.message_id)
@@ -351,7 +348,7 @@ export class Hub {
       if (!c.capabilities?.includes(ATTACHMENTS)) throw fail('attachment-not-negotiated')
       const remoteError = message.payload.attachment_error
       if (remoteError !== undefined) throw fail(peerAttachmentError(remoteError))
-      if (!task.return_attachments || task.codex_call?.mode === 'search') throw fail('attachment-not-requested')
+      if (!task.return_attachments) throw fail('attachment-not-requested')
       const options = { used: attachmentBytes(task.input_attachments), allowData: this.capabilities.includes(ATTACHMENT_DATA) && c.capabilities.includes(ATTACHMENT_DATA) }
       const bundle = c.attachments.take(message, options)
       result.attachments = publishBundle(this.attachmentDir, task.id, 'results', bundle, options)
@@ -365,7 +362,7 @@ export class Hub {
     for (const m of this.store.pending()) {
       const task = this.store.get('tasks', m.task_id)
       if (task?.device_id !== c.device.id) continue
-      if (m.type === 'task.dispatch' && (task.runtime !== deviceRuntime(c.device) || task.connection_lost || task.status !== 'dispatched')) continue
+      if (m.type === 'task.dispatch' && (task.runtime !== deviceRuntime(c.device) || task.connection_lost || task.status !== 'dispatched' || legacyCodexDispatch(m.payload))) continue
       if (c.ws.bufferedAmount > MAX_WIRE_FRAME) break
       sendAttachmentMessage(value => c.ws.send(JSON.stringify(value)), m, this.attachmentDir, 'inputs', this.capabilities.filter(capability => c.capabilities?.includes(capability)))
     }

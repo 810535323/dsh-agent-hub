@@ -38,6 +38,40 @@ test('fixed Harness Session serializes tasks and sends result metadata only', as
   assert.ok(worker.store.db.prepare('SELECT COUNT(*) AS n FROM receipts').get().n > 0)
 })
 
+test('dispatch uses the selected endpoint without inferring a Codex workflow from the prompt', async t => {
+  const { hub, adapters, endpoint } = await setup(t)
+  assert.throws(() => hub.dispatch('master', { endpoint_id: endpoint, prompt: 'work', codex: { mode: 'continue' } }), /legacy-codex-routing-unsupported/)
+  assert.equal(hub.store.all('tasks').length, 0)
+  const prompt = '继续整理之前的 Codex 项目文档'
+  const task = hub.dispatch('master', { endpoint_id: endpoint, prompt })
+  const run = await until(() => adapters.harness.runs[0])
+  assert.equal(run.id, task.id)
+  assert.equal(run.prompt, prompt)
+  adapters.harness.finish(task.id)
+  await until(() => hub.task('master', task.id).status === 'completed')
+  assert.equal(hub.store.all('tasks').length, 1)
+})
+
+test('a worker persists a rejection for legacy dispatch frames from an older Hub', async t => {
+  const { hub, worker, adapters, endpoint, config } = await setup(t)
+  const socket = hub.connections.get(config.device_id).ws
+  const transmit = socket.send.bind(socket)
+  let dispatchId
+  socket.send = raw => {
+    const message = JSON.parse(raw)
+    if (message.type === 'task.dispatch') {
+      dispatchId = message.message_id
+      message.payload.codex_call = { mode: 'resume' }
+    }
+    transmit(JSON.stringify(message))
+  }
+  const task = hub.dispatch('master', { endpoint_id: endpoint, prompt: 'must not execute' })
+  await until(() => hub.task('master', task.id).status === 'interrupted')
+  assert.equal(hub.task('master', task.id).result.reason, 'legacy-codex-routing-unsupported')
+  assert.equal(adapters.harness.runs.length, 0)
+  assert.equal(worker.store.receipt(dispatchId).payload.persisted, true)
+})
+
 test('different Harness devices execute concurrently without sharing sessions or results', async (t) => {
   const { hub, endpoint, adapters, dir, config } = await setup(t)
   const device = hub.enroll({ code: hub.createPair('master').code, name: 'second device' })

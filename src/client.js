@@ -20,9 +20,11 @@ window.__ModuleLoader__.load({ id: 'dsh-agent-hub', factory: (require) => {
     'ERR_TLS_CERT_ALTNAME_INVALID': '主机地址与证书不匹配，请核对 IP 或域名。',
     'https-required': '公网连接请使用 https:// 地址。',
     'unknown-runtime': '该执行入口未启用。',
-    'invalid-runtimes': '此插件只提供 Harness 执行入口。'
-    , 'harness-only-use-local-subagent': '请派发给 Harness，由对应机器的 Harness 通过本地 sub agent 调用 Codex。'
-    , 'legacy-runtime-tasks-require-review': '旧执行入口还有未结束的任务，请先在原机器核查，迁移不会自动重跑。',
+    'invalid-runtimes': '此插件只提供 Harness 执行入口。',
+    'unsupported-worker-profile': '请使用与目标运行时对应的从机插件。',
+    'worker-profile-mismatch': '入口与本机配对的运行时不符，请核对设备及插件配置。',
+    'legacy-codex-routing-unsupported': '请先配对 Codex 从机，再选择它的固定会话入口。',
+    'legacy-runtime-tasks-require-review': '旧执行入口还有未结束的任务，请先在原机器核查，迁移不会自动重跑。',
     'worker-profile-does-not-provide-harness': '此目录属于独立 Codex Worker，请在连接设置中选择 Harness 专用数据目录。',
     'worker-not-running-or-starting': 'Worker 尚未就绪，请稍后重试。',
     'desktop-session-not-bound': '请在该设备的 Agent Hub 管理页绑定或创建专用会话。',
@@ -139,7 +141,7 @@ window.__ModuleLoader__.load({ id: 'dsh-agent-hub', factory: (require) => {
             field('设备名称', input(name, setName, { required: true })), field('本机工作目录', input(cwd, setCwd, { required: true, placeholder: 'C:\\work' })),
             h('details', null, h('summary', null, '主机证书选项'), field('主机公开证书（PEM）', h('textarea', { value: ca, onChange: (e) => setCa(e.target.value), rows: 4, placeholder: '当前主机的证书已内置；更换自签名主机时填写其公开证书。' }))),
             h('button', { className: 'ah-primary', disabled: busy, type: 'submit' }, '绑定并自动连接')),
-          h('p', { className: 'ah-note' }, '模型、凭据、工具与权限沿用从机本地配置。需要 Codex 时，由此 Harness 的本地 sub agent 调用，任务结果仍由 Harness 汇总。')),
+          h('p', { className: 'ah-note' }, '此页面管理 Harness 从机。Codex 和 Antigravity 使用各自插件的管理页。模型、凭据、工具与权限沿用各从机本地配置。')),
         h('div', { className: 'ah-card' }, h('div', { className: 'ah-split' }, h('h2', null, '通信与固定会话'), badge(communication?.connected ? '已连接主机' : '未连接', communication?.connected)),
           h('p', { className: 'ah-subtle' }, 'Worker：', labels[data.worker?.state] || data.worker?.state || '等待启动'), h('p', { className: 'ah-subtle' }, '最近通信：', date(communication?.last_contact_at)),
           communication?.connection_error && h('p', null, friendly(communication.connection_error)), data.worker?.state?.startsWith('error:') && h('p', null, friendly(data.worker.state.slice(6))),

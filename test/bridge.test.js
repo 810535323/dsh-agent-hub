@@ -7,6 +7,7 @@ import { MasterCoordinator } from '../src/master.js'
 import { HarnessBridge } from '../src/adapters/harness-bridge.js'
 import { apply as applyHarness } from '../src/harness-plugin.js'
 import { noticeId } from '../src/reports.js'
+import { DESKTOP_PROFILE } from '../src/runtime-kind.js'
 import { writeConfig } from '../src/util.js'
 import { temp, until, FakeHarnessContext, FakeAdapter, autoReply } from './helpers.js'
 
@@ -38,35 +39,31 @@ test('full Harness route: Worker result -> main-Agent summary -> one WeChat repo
   }
 })
 
-test('Codex discovery and exact-session continuation traverse the existing Worker protocol and yield one final WeChat summary', async t => {
+test('a direct Codex task uses its fixed Thread and yields one final WeChat summary', async t => {
   const dir = temp(t), hub = await new Hub({ dbPath: join(dir, 'hub.sqlite'), adminToken: 'test', port: 0 }).listen()
   const ctx = new FakeHarnessContext(); autoReply(ctx, '主机总结：已在选定 Codex 对话中续写完成')
   ctx.makeSession('main'); const sent = []
   ctx.dshIm = { send: async (...args) => { sent.push(args); return { sent: true } } }
   hub.bindMaster({ session_id: 'main', bot_id: 'wx', target_id: 'user' })
   const coordinator = new MasterCoordinator(ctx, hub)
-  const device = hub.enroll({ code: hub.createPair('main').code, name: 'Worker' })
+  const device = hub.enroll({ code: hub.createPair('main').code, name: 'Codex Worker', worker_profile: DESKTOP_PROFILE, runtime: 'codex' })
   const adapter = new FakeAdapter()
-  const worker = await new Worker({ dbPath: join(dir, 'worker.sqlite'), config: { ...device, hub: 'http://127.0.0.1:' + hub.server.address().port, local_token: 'fake-local', cwd: dir, runtimes: ['harness'] }, adapters: { harness: adapter }, localPort: 0,
-    codexDesktop: { platform: 'win32', invoke: async ({ action }) => { assert.equal(action, 'probe'); return { state: 'absent' } } },
-  }).start()
+  const worker = new Worker({ dbPath: join(dir, 'worker.sqlite'), config: { ...device, hub: 'http://127.0.0.1:' + hub.server.address().port, local_token: 'fake-local', cwd: dir, runtimes: ['codex'] }, adapters: { codex: adapter }, localPort: 0 })
+  worker.store.put('bindings', { id: 'codex', session_id: 'fixed-thread', ready: true, version: 1 })
+  await worker.start()
   try {
     await until(() => hub.listDevices('main')[0]?.endpoints[0]?.ready)
-    const search = hub.dispatch('main', { endpoint_id: device.device_id + ':harness', prompt: '继续之前 Codex alpha 任务', codex: { project_path: 'D:/projects/alpha' } })
-    await until(() => adapter.runs.length === 1)
-    adapter.finish(search.id, { status: 'completed', answer: JSON.stringify({ codex_session_search: { available: true, candidates: [{ session_id: 'native-codex-session', title: 'alpha', cwd: 'D:/projects/alpha', state: 'idle' }] } }) })
-    await until(() => adapter.runs.length === 2)
-    assert.equal(sent.length, 0)
-    const child = hub.store.get('tasks', adapter.runs[1].id)
-    assert.equal(child.codex_call.session_id, 'native-codex-session')
-    assert.equal(adapter.runs[1].codex_call.session_id, child.codex_call.session_id)
-    assert.equal(adapter.runs[1].codex_request, search.request_prompt ?? '继续之前 Codex alpha 任务')
-    adapter.finish(child.id, { status: 'completed', answer: JSON.stringify({ answer: '续写完成', codex_session: { session_id: 'native-codex-session', cwd: 'D:/projects/alpha', state: 'idle' }, verification: ['passed'] }) })
-    await until(() => hub.store.get('notifications', noticeId(hub.store.get('tasks', child.id)))?.state === 'sent')
+    const task = hub.dispatch('main', { endpoint_id: device.device_id + ':codex', prompt: '继续之前的 alpha 任务' })
+    const run = await until(() => adapter.runs[0])
+    assert.equal(run.id, task.id)
+    assert.equal(run.session_id, 'fixed-thread')
+    assert.equal(hub.searchTasks('main', { query: 'alpha', active_only: true })[0].id, task.id)
+    assert.deepEqual(hub.searchTasks('other', { query: 'alpha' }), [])
+    adapter.finish(task.id, { status: 'completed', answer: '从机终稿', verification: ['passed'] })
+    await until(() => hub.store.get('notifications', noticeId(hub.store.get('tasks', task.id)))?.state === 'sent')
     assert.equal(sent.length, 1); assert.match(sent[0][2], /主机总结/)
-    assert.equal(hub.store.all('notifications').some(n => n.task_id === search.id), false)
-    assert.equal(hub.task('main', search.id).codex_resolution.task_id, child.id)
-    assert.equal(hub.store.all('codex_sessions')[0].session_id, 'native-codex-session')
+    assert.doesNotMatch(sent[0][2], /从机终稿/)
+    assert.equal(hub.store.all('tasks').length, 1)
     await until(() => worker.store.pending().length === 0)
   } finally { coordinator.close(); await worker.close(); await hub.close() }
 })
