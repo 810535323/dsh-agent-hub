@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto'
 import { WebSocket, WebSocketServer } from 'ws'
 import { Store } from './store.js'
 import { Rpc } from './rpc.js'
-import { frame, parseFrame, PROTOCOL_VERSION, MAX_FRAME, MAX_WIRE_FRAME, TERMINAL, matchesTask, taskFields, resultOnly, legacyCodexDispatch } from './protocol.js'
+import { frame, parseFrame, PROTOCOL_VERSION, SESSION_ROUTING, SESSIONS_SYNC_TYPE, MAX_SYNC_SESSIONS, MAX_FRAME, MAX_WIRE_FRAME, TERMINAL, matchesTask, taskFields, resultOnly, legacyCodexDispatch, hasProtocolCapability, normalizeSessionSummary } from './protocol.js'
+import { extractKeywords } from './session-search.js'
 import { sameSecret, now, fail, safeError, sleep, writeConfig } from './util.js'
 import { join } from 'node:path'
 import { clientTLS } from './transport.js'
@@ -25,13 +26,14 @@ export class Worker {
     this.store = new Store(dbPath); this.config = config; this.adapters = adapters; this.localPort = localPort
     if (desktop) adapters[desktop].setStore?.(this.store)
     this.attachmentDir = config.cwd && join(config.cwd, '.agent-hub-attachments')
-    this.capabilities = attachmentCapabilities(config.allow_attachment_data ?? process.env.AGENT_HUB_ATTACHMENT_DATA === '1')
+    const baseCaps = attachmentCapabilities(config.allow_attachment_data ?? process.env.AGENT_HUB_ATTACHMENT_DATA === '1')
+    this.capabilities = desktop ? [...baseCaps, SESSION_ROUTING] : baseCaps
     this.peerCapabilities = []
     this.attachmentReceiver = new AttachmentReceiver()
     this.running = new Set(); this.refreshing = false; this.stopped = false; this.instance = randomUUID()
     this.executions = new Set(); this.controlsApplying = new Set()
     this.bindingChanges = new Set(); this.runtimeErrors = new Map(); this.checks = new Map()
-    this.refreshingRuntimes = new Set()
+    this.refreshingRuntimes = new Set(); this.lastSessionSync = new Map(); this.lastSessionPoll = new Map(); this.pollingSessions = new Set()
     this.server = http.createServer((req, res) => this.handleControl(req, res).catch((e) => {
       res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: safeError(e) }))
     }))
@@ -65,6 +67,7 @@ export class Worker {
     void this.refresh(); this.connect()
     this.timer = setInterval(() => {
       this.flush(); void this.refresh(); this.schedule()
+      if (this.desktopRuntime && this.ready) void this.pollSessions(this.desktopRuntime, this.adapters[this.desktopRuntime])
       for (const c of this.store.all('controls').filter((c) => c.state === 'pending')) void this.applyControl(c.id)
       for (const i of this.store.all('interactions').filter((i) => !i.resolved && i.expires_at < Date.now())) {
         const t = this.store.get('tasks', i.task_id)
@@ -75,10 +78,15 @@ export class Worker {
     }, 1000); this.timer.unref()
     return this
   }
+  sessionKey(runtime, sessionId) { return runtime + ':' + sessionId }
+  hasRunningRuntime(runtime) {
+    for (const key of this.running) if (key.startsWith(runtime + ':')) return true
+    return false
+  }
   endpoints() {
-    const uncertain = this.desktopRuntime && this.store.all('tasks').some(t => t.runtime === this.desktopRuntime && t.status === 'uncertain')
     return Object.keys(this.adapters).map((runtime) => {
       const b = this.store.get('bindings', runtime)
+      const uncertain = this.desktopRuntime && this.store.all('tasks').some(t => t.runtime === this.desktopRuntime && t.status === 'uncertain' && (!b?.session_id || t.session_id === b.session_id))
       const binding = this.desktopRuntime && this.bindingChanges.has(runtime)
       const restarting = this.desktopRuntime && this.replacing
       const reason = restarting ? 'desktop-worker-restarting' : uncertain ? 'desktop-execution-requires-reconciliation' : binding ? 'desktop-session-binding' : this.runtimeErrors.get(runtime)
@@ -89,7 +97,7 @@ export class Worker {
   async refresh() {
     if (this.stopped || this.unpairing || this.unpaired || this.revoked || this.replacing) return
     await Promise.all(Object.entries(this.adapters).map(async ([runtime, adapter]) => {
-        if (this.running.has(runtime) || this.bindingChanges.has(runtime) || this.refreshingRuntimes.has(runtime)) return
+        if (this.hasRunningRuntime(runtime) || this.bindingChanges.has(runtime) || this.refreshingRuntimes.has(runtime)) return
         this.refreshingRuntimes.add(runtime); this.refreshing = true
         const before = this.store.get('bindings', runtime)
         try {
@@ -172,10 +180,19 @@ export class Worker {
         this.connection_error = 'hub-does-not-support-desktop-workers'
         throw fail(this.connection_error)
       }
-      this.peerCapabilities = peerCapabilities(m.payload, PROTOCOL_VERSION)
+      this.peerCapabilities = [
+        ...peerCapabilities(m.payload, PROTOCOL_VERSION),
+        ...(hasProtocolCapability(m.payload, SESSION_ROUTING, PROTOCOL_VERSION) ? [SESSION_ROUTING] : []),
+      ]
       this.ready = true
+      this.lastSessionSync.clear()
       for (const t of this.store.all('tasks').filter((t) => ['accepted', 'starting', 'running', 'uncertain'].includes(t.status))) this.emitState(t)
-      this.flush(); this.schedule(); return
+      this.flush(); this.schedule()
+      if (this.desktopRuntime) {
+        this.syncSessions(this.desktopRuntime, { force: true })
+        void this.pollSessions(this.desktopRuntime, this.adapters[this.desktopRuntime], true)
+      }
+      return
     }
     if (m.type === 'ack') { this.store.acknowledge(m); return }
     if (m.type === CHUNK_TYPE) {
@@ -191,14 +208,25 @@ export class Worker {
     if (m.type === 'task.dispatch') {
       if (m.payload.runtime !== (this.desktopRuntime || 'harness') || this.desktopRuntime && !this.ready) throw fail('worker-profile-mismatch')
       const b = this.store.get('bindings', m.payload.runtime)
-      const bindingMismatch = !b?.ready || b.version !== m.binding_version || b.session_id !== m.payload.session_id
+      const dynamicSession = typeof m.payload.target_session_id === 'string' && m.payload.target_session_id.trim() ? m.payload.target_session_id.trim() : null
+      if (dynamicSession && (!this.desktopRuntime || dynamicSession.length > 256)) throw fail('session-routing-unsupported')
+      const targetCwd = typeof m.payload.cwd === 'string' && m.payload.cwd.trim() ? m.payload.cwd.trim().slice(0, 2048) : undefined
+      const effectiveSessionId = dynamicSession || m.payload.session_id
+      const bindingMismatch = dynamicSession
+        ? !b?.ready || b.version !== m.binding_version
+        : !b?.ready || b.version !== m.binding_version || b.session_id !== m.payload.session_id
       const retired = legacyCodexDispatch(m.payload)
       if (bindingMismatch && !this.desktopRuntime && !retired) throw fail('binding-mismatch')
       const rejection = retired ? 'legacy-codex-routing-unsupported' : bindingMismatch ? 'binding-changed-before-start' : null
       if (task && !matchesTask(task, m)) throw fail('task-mismatch')
       this.store.transaction(() => {
         if (!task) {
-          task = { id: m.task_id, attempt_id: m.attempt_id, binding_version: m.binding_version, runtime: m.payload.runtime, session_id: m.payload.session_id, prompt: m.payload.prompt, status: 'accepted', created_at: now() }
+          task = {
+            id: m.task_id, attempt_id: m.attempt_id, binding_version: m.binding_version, runtime: m.payload.runtime,
+            session_id: effectiveSessionId, prompt: m.payload.prompt, status: 'accepted', created_at: now(),
+            ...(dynamicSession ? { target_session_id: dynamicSession } : {}),
+            ...(targetCwd ? { cwd: targetCwd } : {}),
+          }
           try { if (!rejection) Object.assign(task, this.receiveDispatchAttachments(m)) }
           catch (error) {
             this.attachmentReceiver.reset()
@@ -335,27 +363,141 @@ export class Worker {
       this.store.put('tasks', { ...task, status: result.status, result, finished_at: now() })
       this.store.enqueue(frame('task.result', result, taskFields(task)))
     }); this.flush()
+    if (this.desktopRuntime && task.session_id) {
+      this.touchSessionIndex(task.runtime, task.session_id, {
+        cwd: task.cwd, status: 'idle', last_active_at: now(),
+        prompt: task.prompt, answer: result.answer,
+      })
+    }
+  }
+  touchSessionIndex(runtime, sessionId, patch = {}) {
+    if (!this.desktopRuntime || !sessionId) return
+    const id = this.sessionKey(runtime, sessionId)
+    const prev = this.store.get('session_index', id) || { id, session_id: sessionId, runtime, title: null, cwd: this.config.cwd || '', keywords: [], last_summary: '', last_active_at: null, status: 'idle' }
+    const nextTitle = patch.title !== undefined ? patch.title : prev.title
+    const nextCwd = patch.cwd || prev.cwd || this.config.cwd || ''
+    const mergedKwText = [nextTitle || '', nextCwd, patch.prompt || '', patch.answer || ''].filter(Boolean).join(' ')
+    const extracted = mergedKwText ? extractKeywords(mergedKwText, 16) : []
+    const keywords = [...new Set([...(extracted || []), ...(prev.keywords || [])])].slice(0, 24)
+    const rawSummary = (patch.answer || patch.prompt || '').replace(/\s+/g, ' ').trim()
+    const last_summary = rawSummary ? rawSummary.slice(0, 240) : (patch.last_summary !== undefined ? patch.last_summary : prev.last_summary)
+    const next = {
+      id,
+      ...normalizeSessionSummary({
+        session_id: sessionId, runtime, title: nextTitle, cwd: nextCwd, keywords, last_summary,
+        last_active_at: patch.last_active_at || prev.last_active_at || now(),
+        status: patch.status || prev.status || 'idle',
+      }, runtime),
+    }
+    this.store.put('session_index', next)
+    this.syncSessions(runtime)
+  }
+  async pollSessions(runtime, adapter, force = false) {
+    if (!this.desktopRuntime || !adapter || typeof adapter.listSessions !== 'function') return
+    if (this.stopped || this.unpairing || this.unpaired || this.revoked || this.replacing || this.bindingChanges.has(runtime)) return
+    if (this.pollingSessions.has(runtime)) return
+    const last = this.lastSessionPoll.get(runtime) || 0
+    if (!force && Date.now() - last < 30000) return
+    this.pollingSessions.add(runtime)
+    this.lastSessionPoll.set(runtime, Date.now())
+    try {
+      const listed = await adapter.listSessions()
+      if (this.stopped) return
+      const rows = Array.isArray(listed?.sessions) ? listed.sessions : []
+      const seen = new Set()
+      this.store.transaction(() => {
+        for (const row of rows) {
+          if (!row?.session_id) continue
+          const id = this.sessionKey(runtime, row.session_id)
+          seen.add(id)
+          const prev = this.store.get('session_index', id)
+          const liveStatus = this.running.has(id)
+            ? 'running'
+            : this.store.all('tasks').some(t => t.runtime === runtime && t.session_id === row.session_id && t.status === 'uncertain')
+              ? 'uncertain'
+              : (row.status === 'running' ? 'running' : 'idle')
+          const title = row.title ?? prev?.title ?? null
+          const cwd = row.cwd || prev?.cwd || this.config.cwd || ''
+          const extracted = extractKeywords([title || '', cwd, row.last_summary || ''].join(' '), 16)
+          const keywords = [...new Set([...(prev?.keywords || []), ...extracted])].slice(0, 24)
+          const entry = {
+            id,
+            ...normalizeSessionSummary({
+              session_id: row.session_id, runtime, title, cwd, keywords,
+              last_summary: prev?.last_summary || row.last_summary || '',
+              last_active_at: row.last_active_at || prev?.last_active_at || null,
+              status: liveStatus,
+            }, runtime),
+          }
+          this.store.put('session_index', entry)
+        }
+        const bound = this.store.get('bindings', runtime)
+        if (bound?.session_id) {
+          const boundId = this.sessionKey(runtime, bound.session_id)
+          if (!seen.has(boundId) && !this.store.get('session_index', boundId)) {
+            const bindingMeta = adapter.binding?.id === bound.session_id ? adapter.binding : null
+            this.store.put('session_index', {
+              id: boundId,
+              ...normalizeSessionSummary({
+                session_id: bound.session_id, runtime,
+                title: bindingMeta?.title || null, cwd: bindingMeta?.directory || this.config.cwd || '',
+                keywords: extractKeywords([bindingMeta?.title || '', bindingMeta?.directory || this.config.cwd || ''].join(' '), 12),
+                last_summary: '', last_active_at: now(), status: this.running.has(boundId) ? 'running' : 'idle',
+              }, runtime),
+            })
+          }
+        }
+      })
+      this.syncSessions(runtime, { force, truncated: listed?.truncated === true })
+    } catch {}
+    finally { this.pollingSessions.delete(runtime) }
+  }
+  syncSessions(runtime, { force = false, truncated = false } = {}) {
+    if (!this.desktopRuntime || !this.ready || this.ws?.readyState !== WebSocket.OPEN) return
+    if (!this.peerCapabilities.includes(SESSION_ROUTING)) return
+    const records = this.store.byPrefix('session_index', runtime + ':')
+      .map(({ id, ...entry }) => {
+        const key = this.sessionKey(runtime, entry.session_id)
+        const liveStatus = this.running.has(key)
+          ? 'running'
+          : this.store.all('tasks').some(t => t.runtime === runtime && t.session_id === entry.session_id && t.status === 'uncertain')
+            ? 'uncertain'
+            : entry.status
+        return normalizeSessionSummary({ ...entry, status: liveStatus }, runtime)
+      })
+      .sort((a, b) => String(b.last_active_at || '').localeCompare(String(a.last_active_at || '')))
+      .slice(0, MAX_SYNC_SESSIONS)
+    const payload = { runtime, sessions: records, truncated: truncated === true }
+    const signature = JSON.stringify(payload)
+    if (!force && this.lastSessionSync.get(runtime) === signature) return
+    this.lastSessionSync.set(runtime, signature)
+    this.send(frame(SESSIONS_SYNC_TYPE, payload))
   }
   schedule() {
     if (!this.ready || this.stopped || this.unpairing || this.unpaired || this.revoked || this.replacing) return
     for (const [runtime, adapter] of Object.entries(this.adapters)) {
-      if (this.running.has(runtime) || this.bindingChanges.has(runtime) || !this.store.get('bindings', runtime)?.ready) continue
+      if (this.bindingChanges.has(runtime) || !this.store.get('bindings', runtime)?.ready) continue
       if (this.desktopRuntime && this.refreshingRuntimes.has(runtime)) continue
-      if (this.store.all('tasks').some((t) => t.runtime === runtime && t.status === 'uncertain' && !this.retiredSubmission(t))) continue
-      const task = this.store.all('tasks').find((t) => t.runtime === runtime && t.status === 'accepted')
-      if (!task) continue
-      this.running.add(runtime); this.update(task.id, { status: 'starting' })
-      const hooks = {
-        started: (turn) => this.update(task.id, { status: 'running', native_turn_id: String(turn) }),
-        interaction: (value) => this.interaction(task.id, value), resolved: (id) => this.resolveInteraction(task.id, id),
+      const accepted = this.store.all('tasks').filter((t) => t.runtime === runtime && t.status === 'accepted')
+      for (const task of accepted) {
+        const key = this.sessionKey(runtime, task.session_id)
+        if (this.running.has(key)) continue
+        if (this.store.all('tasks').some((t) => t.runtime === runtime && t.session_id === task.session_id && t.status === 'uncertain' && !this.retiredSubmission(t))) continue
+        this.running.add(key); this.update(task.id, { status: 'starting' })
+        this.touchSessionIndex(runtime, task.session_id, { cwd: task.cwd, status: 'running', last_active_at: now(), prompt: task.prompt })
+        const hooks = {
+          started: (turn) => this.update(task.id, { status: 'running', native_turn_id: String(turn) }),
+          interaction: (value) => this.interaction(task.id, value), resolved: (id) => this.resolveInteraction(task.id, id),
+        }
+        const execute = () => this.desktopRuntime
+          ? adapter.run({ ...task, prompt: '【Agent Hub task=' + task.id + '】\n' + task.prompt + attachmentPrompt(task) }, hooks)
+          : adapter.run(task, hooks)
+        const execution = Promise.resolve().then(execute).then((result) => this.finish(task.id, result)).catch((e) => {
+          this.update(task.id, { status: 'uncertain', reason: safeError(e) })
+          this.touchSessionIndex(runtime, task.session_id, { status: 'uncertain', last_active_at: now() })
+        }).finally(() => { this.running.delete(key); this.executions.delete(execution); this.schedule() })
+        this.executions.add(execution)
       }
-      const execute = () => this.desktopRuntime
-        ? adapter.run({ ...task, prompt: '【Agent Hub task=' + task.id + '】\n' + task.prompt + attachmentPrompt(task) }, hooks)
-        : adapter.run(task, hooks)
-      const execution = Promise.resolve().then(execute).then((result) => this.finish(task.id, result)).catch((e) => {
-        this.update(task.id, { status: 'uncertain', reason: safeError(e) })
-      }).finally(() => { this.running.delete(runtime); this.executions.delete(execution); this.schedule() })
-      this.executions.add(execution)
     }
   }
   send(m) { if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(m)) }
@@ -407,7 +549,7 @@ export class Worker {
     const adapter = this.adapters[runtime]
     if (!adapter?.bindSession) throw fail('unknown-runtime')
     if (sessionId !== null && (typeof sessionId !== 'string' || !sessionId || sessionId.length > 256)) throw fail('invalid-session-id')
-    const busy = () => this.running.has(runtime) || this.store.all('tasks').some((t) => t.runtime === runtime && !TERMINAL.has(t.status))
+    const busy = () => this.hasRunningRuntime(runtime) || this.store.all('tasks').some((t) => t.runtime === runtime && !TERMINAL.has(t.status))
     if (this.bindingChanges.has(runtime) || busy()) throw fail('runtime-has-active-tasks')
     this.bindingChanges.add(runtime)
     try {

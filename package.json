@@ -1,6 +1,6 @@
 {
   "name": "dsh-agent-hub",
-  "version": "0.4.0",
+  "version": "5.0.0",
   "type": "module",
   "description": "微信主控与 Harness、Codex、Antigravity 固定会话任务 | WeChat orchestration for Harness, Codex and Antigravity",
   "main": "src/plugin.js",
@@ -13,7 +13,8 @@
   },
   "bin": {
     "agent-hub": "bin/agent-hub.js",
-    "agent-hub-companion": "bin/agent-hub-companion.js"
+    "agent-hub-companion": "bin/agent-hub-companion.js",
+    "agent-hub-cli": "bin/agent-hub-cli.js"
   },
   "scripts": {
     "test": "node --test --test-concurrency=1 test/*.test.js",

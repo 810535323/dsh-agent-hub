@@ -1,6 +1,6 @@
 {
   "name": "agent-hub-worker",
-  "version": "0.4.0",
+  "version": "5.0.0",
   "description": "Connect a local Codex worker and a fixed session to Agent Hub.",
   "license": "MIT",
   "requires_local_executor": true,

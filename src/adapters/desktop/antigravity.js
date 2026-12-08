@@ -38,6 +38,9 @@ export class AntigravityAdapter {
     this.promptTimeout = promptTimeout
     this.sessionPins = new Map()
     this.submissions = new Map()
+    this.actives = new Map()
+    this.loadedSessions = new Set()
+    this.preparing = new Map()
   }
 
   setStore(store) { this.store = store }
@@ -58,32 +61,76 @@ export class AntigravityAdapter {
     this.checkWorkspace(cwd)
     const sessionId = requireText(binding.session_id, 'session-id', 256)
     if (this.boundSession && this.boundSession !== sessionId) throw fail('session-mismatch')
-    return this.prepareSession(sessionId)
+    const result = await this.prepareSession(sessionId, this.cwd)
+    this.boundSession = result.session_id
+    return result
   }
 
   async bindSession(sessionId, cwd) {
-    if (this.active || this.preparing) throw fail('runtime-has-active-tasks')
+    if (this.actives.size > 0 || this.preparing.size > 0) throw fail('runtime-has-active-tasks')
     this.checkWorkspace(cwd)
     if (sessionId !== null) requireText(sessionId, 'session-id', 256)
-    return this.prepareSession(sessionId)
+    const result = await this.prepareSession(sessionId, this.cwd)
+    this.boundSession = result.session_id
+    return result
   }
 
-  async prepareSession(sessionId) {
+  async listSessions(cwd = this.cwd) {
     if (this.stopped) throw fail('antigravity-acp-unavailable')
-    if (sessionId !== null && this.client?.sessionId === sessionId && !this.client.closed) return { session_id: sessionId }
-    if (this.preparing) {
-      if (sessionId === this.preparing.sessionId) return this.preparing.operation
-      throw fail('runtime-has-active-tasks')
+    const client = await this.connect()
+    if (!object(client.capabilities?.list)) return { sessions: [], truncated: false }
+    const targetCwd = resolve(cwd)
+    const sessions = new Map()
+    const cursors = new Set()
+    let cursor
+    for (let page = 0; page < 4; page++) {
+      const result = await client.request('session/list', { cwd: targetCwd, ...(cursor ? { cursor } : {}) })
+      if (!Array.isArray(result?.sessions)) throw fail('antigravity-invalid-session-list')
+      for (const session of result.sessions) {
+        if (typeof session?.sessionId !== 'string' || !session.sessionId.trim()) continue
+        const sessionCwd = typeof session.cwd === 'string' && isAbsolute(session.cwd) ? resolve(session.cwd) : targetCwd
+        sessions.set(session.sessionId, {
+          session_id: session.sessionId,
+          title: typeof session.title === 'string' && session.title.trim() ? session.title.trim().slice(0, 256) : null,
+          cwd: sessionCwd,
+          last_active_at: typeof session.updatedAt === 'string' ? session.updatedAt
+            : typeof session.lastActiveAt === 'string' ? session.lastActiveAt : null,
+          status: this.actives.has(session.sessionId) ? 'running' : 'idle',
+        })
+      }
+      cursor = result.nextCursor
+      if (cursor == null) return { sessions: [...sessions.values()], truncated: false }
+      if (typeof cursor !== 'string' || cursors.has(cursor)) break
+      cursors.add(cursor)
     }
-    const operation = this.openSession(sessionId)
-    this.preparing = { sessionId, operation }
+    return { sessions: [...sessions.values()], truncated: true }
+  }
+
+  async prepareSession(sessionId, targetCwd = this.cwd) {
+    if (this.stopped) throw fail('antigravity-acp-unavailable')
+    const resolvedCwd = resolve(targetCwd)
+    const cwdKey = pathKey(resolvedCwd)
+    if (sessionId !== null && this.loadedSessions.has(sessionId) && this.client && !this.client.closed) {
+      const pin = this.get(sessions, this.sessionPins, sessionId)
+      if (!pin || pin.cwd === cwdKey) return { session_id: sessionId }
+      throw fail('antigravity-workspace-mismatch')
+    }
+    const prepKey = sessionId === null ? '__new__' : sessionId
+    const existing = this.preparing.get(prepKey)
+    if (existing) {
+      if (existing.cwdKey === cwdKey) return existing.operation
+      throw fail('antigravity-workspace-mismatch')
+    }
+    const operation = this.openSession(sessionId, resolvedCwd)
+    this.preparing.set(prepKey, { sessionId, cwdKey, operation })
     try { return await operation }
-    finally { this.preparing = null }
+    finally { this.preparing.delete(prepKey) }
   }
 
   async connect() {
     if (this.client && !this.client.closed) return this.client
     await this.client?.close()
+    this.loadedSessions.clear()
     if (this.stopped) throw fail('antigravity-acp-unavailable')
     const client = new AntigravityAcp({ ...this.options,
       onSend: (connection, message) => this.onSend(connection, message),
@@ -104,39 +151,42 @@ export class AntigravityAdapter {
     }
   }
 
-  async openSession(sessionId) {
-    this.checkWorkspace(this.cwd)
+  async openSession(sessionId, targetCwd = this.cwd) {
+    const resolvedCwd = resolve(targetCwd)
+    const cwdKey = pathKey(resolvedCwd)
     const client = await this.connect()
-    const params = { cwd: this.cwd, mcpServers: [] }
+    const params = { cwd: resolvedCwd, mcpServers: [] }
     if (sessionId === null) {
+      this.checkWorkspace(resolvedCwd)
       const result = await client.request('session/new', params)
       sessionId = requireText(result?.sessionId, 'session-id', 256)
     } else {
       if (!object(client.capabilities?.resume)) throw fail('antigravity-session-resume-unavailable')
       const pin = this.get(sessions, this.sessionPins, sessionId)
       if (pin) {
-        if (pin.cwd !== this.workspace) throw fail('antigravity-workspace-mismatch')
-      } else await this.verifySessionWorkspace(client, sessionId)
+        if (pin.cwd !== cwdKey) throw fail('antigravity-workspace-mismatch')
+      } else await this.verifySessionWorkspace(client, sessionId, resolvedCwd)
       const result = await client.request('session/resume', { sessionId, ...params })
       if (!object(result) || (Object.hasOwn(result, 'sessionId') && result.sessionId !== sessionId)) throw fail('session-mismatch')
     }
     if (client.closed) throw fail('antigravity-acp-unavailable')
-    this.put(sessions, this.sessionPins, { id: sessionId, cwd: this.workspace })
-    client.sessionId = sessionId
-    this.boundSession = sessionId
+    this.put(sessions, this.sessionPins, { id: sessionId, cwd: cwdKey })
+    this.loadedSessions.add(sessionId)
     return { session_id: sessionId }
   }
 
-  async verifySessionWorkspace(client, sessionId) {
+  async verifySessionWorkspace(client, sessionId, targetCwd = this.cwd) {
     if (!object(client.capabilities?.list)) throw fail('antigravity-session-list-unavailable')
+    const resolvedCwd = resolve(targetCwd)
+    const cwdKey = pathKey(resolvedCwd)
     const cursors = new Set()
     let cursor
     do {
-      const result = await client.request('session/list', { cwd: this.cwd, ...(cursor ? { cursor } : {}) })
+      const result = await client.request('session/list', { cwd: resolvedCwd, ...(cursor ? { cursor } : {}) })
       if (!Array.isArray(result?.sessions)) throw fail('antigravity-invalid-session-list')
       const session = result.sessions.find(value => value?.sessionId === sessionId)
       if (session) {
-        if (typeof session.cwd !== 'string' || !isAbsolute(session.cwd) || pathKey(session.cwd) !== this.workspace) throw fail('antigravity-workspace-mismatch')
+        if (typeof session.cwd !== 'string' || !isAbsolute(session.cwd) || pathKey(session.cwd) !== cwdKey) throw fail('antigravity-workspace-mismatch')
         return
       }
       cursor = result.nextCursor
@@ -153,7 +203,11 @@ export class AntigravityAdapter {
     if (this.store && !evidence && task.reason === 'worker-restarted' && !task.native_turn_id) {
       return { status: 'interrupted', reason: 'worker-restarted-before-start' }
     }
-    if (owns(evidence, task) && evidence.cwd === this.workspace && TERMINAL.has(evidence.result?.status)) return evidence.result
+    const expectedWorkspace = task.cwd ? pathKey(task.cwd) : this.workspace
+    const workspaceMatches = task.target_session_id
+      ? (!task.cwd || evidence?.cwd === expectedWorkspace)
+      : evidence?.cwd === this.workspace
+    if (owns(evidence, task) && workspaceMatches && TERMINAL.has(evidence.result?.status)) return evidence.result
     return null
   }
 
@@ -164,16 +218,20 @@ export class AntigravityAdapter {
       if (result) return result
       throw fail('antigravity-submission-unknown')
     }
-    if (!this.boundSession || task.session_id !== this.boundSession) throw fail('desktop-session-not-bound')
-    if (this.active || (this.preparing && this.preparing.sessionId !== task.session_id)) throw fail('runtime-has-active-tasks')
+    const isDynamic = Boolean(task.target_session_id)
+    if (!isDynamic && (!this.boundSession || task.session_id !== this.boundSession)) throw fail('desktop-session-not-bound')
+    if (this.actives.has(task.session_id)) throw fail('runtime-has-active-tasks')
     const text = requireText(task.prompt, 'prompt', MAX_FRAME)
+    const pin = this.get(sessions, this.sessionPins, task.session_id)
+    const targetCwd = task.cwd ? resolve(task.cwd) : (isDynamic && pin?.cwd ? pin.cwd : this.cwd)
+    const targetWorkspace = pathKey(targetCwd)
     const identity = { id: taskKey(task), task_id: task.id, attempt_id: task.attempt_id,
-      binding_version: task.binding_version, session_id: task.session_id, cwd: this.workspace }
+      binding_version: task.binding_version, session_id: task.session_id, cwd: targetWorkspace }
     const active = { identity, hooks, answer: '', interactions: new Map() }
-    this.active = active
+    this.actives.set(task.session_id, active)
     try {
-      this.checkWorkspace(this.cwd)
-      await this.prepareSession(task.session_id)
+      if (!isDynamic) this.checkWorkspace(targetCwd)
+      await this.prepareSession(task.session_id, targetCwd)
       if (active.cancelled) return { status: 'cancelled', answer: '' }
       active.client = this.client
       const outcome = await active.client.request('session/prompt', {
@@ -186,12 +244,12 @@ export class AntigravityAdapter {
       return result
     } catch (error) {
       if (!active.evidence) return { status: active.cancelled ? 'cancelled' : 'failed', reason: safeError(error), answer: '' }
-      await active.client.close()
+      if (this.actives.size <= 1) await active.client.close()
       throw fail('antigravity-submission-unknown')
     } finally {
-      this.active = null
+      this.actives.delete(task.session_id)
       for (const [id, interaction] of active.interactions) {
-        if (!active.client.closed) {
+        if (active.client && !active.client.closed) {
           try { active.client.respond(interaction.rpcId, interaction.cancelled) } catch {}
         }
         active.hooks.resolved?.(id)
@@ -201,8 +259,9 @@ export class AntigravityAdapter {
 
   // ACP v1 correlates a prompt's terminal response by JSON-RPC request ID.
   onSend(client, message) {
-    const active = this.active
-    if (message.method !== 'session/prompt' || active?.client !== client) return
+    if (message.method !== 'session/prompt') return
+    const active = this.actives.get(message.params?.sessionId)
+    if (!active || active.client !== client) return
     const evidence = { ...active.identity, native_turn_id: message.id }
     this.put(prompts, this.submissions, evidence)
     active.evidence = evidence
@@ -211,12 +270,18 @@ export class AntigravityAdapter {
   }
 
   onMessage(client, message) {
-    const active = this.active?.client === client && this.active.receiving ? this.active : null
     const { method, id, params } = message
     if (method === undefined) {
-      if (active && id === active.evidence.native_turn_id) active.receiving = false
+      for (const candidate of this.actives.values()) {
+        if (candidate.client === client && candidate.receiving && candidate.evidence?.native_turn_id === id) {
+          candidate.receiving = false
+          break
+        }
+      }
       return
     }
+    const candidate = params?.sessionId ? this.actives.get(params.sessionId) : null
+    const active = candidate?.client === client && candidate.receiving ? candidate : null
     const current = active && params?.sessionId === active.identity.session_id
     if (!Object.hasOwn(message, 'id')) {
       if (current && method === 'session/update' && params.update?.sessionUpdate === 'agent_message_chunk') {
@@ -243,7 +308,7 @@ export class AntigravityAdapter {
   }
 
   async decision(task, interaction, answer) {
-    const active = this.active
+    const active = this.actives.get(task.session_id)
     const id = interaction.native_id
     const pending = active?.interactions.get(id)
     if (!pending || !active.receiving || active.cancelled || !owns(active.evidence, task)) throw fail('interaction-not-pending')
@@ -258,7 +323,7 @@ export class AntigravityAdapter {
   }
 
   async cancel(task) {
-    const active = this.active
+    const active = this.actives.get(task.session_id)
     if (!active || !owns(active.evidence || active.identity, task) || (active.evidence && !active.receiving)) throw fail('unknown-native-turn')
     if (active.cancelled) return
     if (active.evidence) active.client.notify('session/cancel', { sessionId: active.identity.session_id })

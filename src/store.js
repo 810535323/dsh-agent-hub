@@ -16,6 +16,7 @@ export class Store {
   }
   get(bucket, id) { const r = this.db.prepare('SELECT value FROM records WHERE bucket=? AND id=?').get(bucket, id); return r ? JSON.parse(r.value) : null }
   all(bucket) { return this.db.prepare('SELECT value FROM records WHERE bucket=? ORDER BY rowid').all(bucket).map((x) => JSON.parse(x.value)) }
+  byPrefix(bucket, prefix) { return this.db.prepare('SELECT value FROM records WHERE bucket=? AND id>=? AND id<? ORDER BY rowid').all(bucket, prefix, prefix + '\uffff').map((x) => JSON.parse(x.value)) }
   put(bucket, value) { this.db.prepare('INSERT INTO records VALUES(?,?,?) ON CONFLICT(bucket,id) DO UPDATE SET value=excluded.value').run(bucket, value.id, JSON.stringify(value)); return value }
   remove(bucket, id) { this.db.prepare('DELETE FROM records WHERE bucket=? AND id=?').run(bucket, id) }
   receipt(id) { const r = this.db.prepare('SELECT value FROM receipts WHERE id=?').get(id); return r ? JSON.parse(r.value) : null }

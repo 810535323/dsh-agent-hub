@@ -110,7 +110,7 @@ test('Hub health and the console identify the current build and supported worker
   const { hub } = await until(() => controller.master)
   const { body } = await getJson('http://127.0.0.1:' + hub.server.address().port + '/health')
   assert.equal(body.protocol, 2)
-  assert.equal(body.protocol_version, '0.4.0')
+  assert.equal(body.protocol_version, '5.0.0')
   assert.equal(body.desktop_worker_profile, 'agent-hub-desktop')
   assert.deepEqual(body.desktop_runtimes, ['codex', 'antigravity'])
   assert.deepEqual(body.worker_types, ['harness', 'codex', 'antigravity'])

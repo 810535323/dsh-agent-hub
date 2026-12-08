@@ -75,6 +75,9 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       threadId = params.threadId
       result(id, { thread: thread(threadId) })
     }
+  } else if (method === 'thread/unsubscribe') {
+    if (threadId === params.threadId) threadId = null
+    result(id, {})
   } else if (method === 'turn/start') {
     if (mode === 'lost-start') return process.exit(0)
     currentTurn = ++turnCount === 1 ? turnId : `${turnId}-${turnCount}`

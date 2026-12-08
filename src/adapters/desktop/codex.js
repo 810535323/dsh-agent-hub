@@ -124,6 +124,8 @@ export class CodexAdapter {
     this.timeoutMs = timeoutMs
     this.turnTimeoutMs = turnTimeoutMs
     this.maxLineBytes = maxLineBytes
+    this.actives = new Map()
+    this.loadedIds = new Set()
   }
 
   setStore(store) { this.store = store }
@@ -139,14 +141,16 @@ export class CodexAdapter {
       timeoutMs: this.timeoutMs, maxLineBytes: this.maxLineBytes,
       receive: (message, bytes) => this.receive(client, message, bytes),
       disconnect: (error) => {
-        if (this.connection === client) { this.connection = null; this.loadedId = null }
-        if (this.active?.client === client) this.active.done.reject(error)
+        if (this.connection === client) { this.connection = null; this.loadedIds.clear() }
+        for (const active of this.actives.values()) {
+          if (active.client === client) active.done.reject(error)
+        }
       },
     })
     this.connection = client
     client.ready = (async () => {
       try {
-        await client.request('initialize', { clientInfo: { name: 'dsh_agent_hub', version: '0.4.0' }, capabilities: {
+        await client.request('initialize', { clientInfo: { name: 'dsh_agent_hub', version: '5.0.0' }, capabilities: {
           experimentalApi: true,
           optOutNotificationMethods: ['item/agentMessage/delta', 'item/commandExecution/outputDelta', 'item/fileChange/outputDelta', 'item/reasoning/textDelta', 'item/reasoning/summaryTextDelta'],
         } })
@@ -196,50 +200,58 @@ export class CodexAdapter {
   }
 
   async bindSession(id, cwd = this.cwd) {
-    if (this.active || this.preparing) throw fail('codex-session-busy')
+    if (this.actives.size > 0 || this.preparing) throw fail('codex-session-busy')
     if (id !== null) requireText(id, 'codex-session-id', 256)
     const directory = workspace(cwd)
     if (this.cwd && !sameWorkspace(directory, workspace(this.cwd))) throw fail('codex-session-workspace-mismatch')
     this.preparing = true
     try {
-      const { thread } = await this.load(id, directory)
+      const { thread } = await this.load(id, directory, { unsubscribeOthers: true })
       this.binding = { id: thread.id, directory, title: id === null ? NEW_THREAD_TITLE : threadTitle(thread) }
       return { session_id: thread.id }
     } finally { this.preparing = false }
   }
 
-  async load(id, cwd) {
-    const client = await this.connect(cwd)
-    const previous = this.loadedId
+  async load(id, cwd, { unsubscribeOthers = false } = {}) {
+    const connectCwd = cwd || this.cwd || process.cwd()
+    const client = await this.connect(connectCwd)
     let thread
+    let resolvedCwd = cwd
     if (id === null) {
-      const result = await client.request('thread/start', { cwd, ephemeral: false })
-      thread = verifyThread(result?.thread, null, cwd)
+      const result = await client.request('thread/start', { cwd: resolvedCwd, ephemeral: false })
+      thread = verifyThread(result?.thread, null, resolvedCwd)
       verifyIdle(thread)
       await client.request('thread/name/set', { threadId: thread.id, name: NEW_THREAD_TITLE })
     } else {
       const result = await client.request('thread/read', { threadId: id })
-      thread = verifyThread(result?.thread, id, cwd)
+      if (!resolvedCwd) resolvedCwd = workspace(result?.thread?.cwd, 'codex-session-workspace-mismatch')
+      thread = verifyThread(result?.thread, id, resolvedCwd)
       verifyIdle(thread, true)
-      if (this.loadedId !== id || thread.status.type !== 'idle') {
+      if (!this.loadedIds.has(id) || thread.status.type !== 'idle') {
         // Never override cwd on resume. The persisted project must match on both responses.
         const resumed = await client.request('thread/resume', { threadId: id, excludeTurns: true })
-        thread = verifyThread(resumed?.thread, id, cwd)
+        thread = verifyThread(resumed?.thread, id, resolvedCwd)
         verifyIdle(thread)
       }
     }
-    if (previous && previous !== thread.id) {
-      try { await client.request('thread/unsubscribe', { threadId: previous }) }
-      catch (error) { client.stop(error); throw error }
+    if (unsubscribeOthers) {
+      for (const previous of [...this.loadedIds]) {
+        if (previous !== thread.id && !this.actives.has(previous)) {
+          try { await client.request('thread/unsubscribe', { threadId: previous }) }
+          catch (error) { client.stop(error); throw error }
+          this.loadedIds.delete(previous)
+        }
+      }
     }
     if (client.closed) throw client.closed
-    this.loadedId = thread.id
-    return { client, thread }
+    this.loadedIds.add(thread.id)
+    return { client, thread, cwd: resolvedCwd }
   }
 
   async run(task, hooks = {}) {
-    if (this.active || this.preparing) return { status: 'failed', reason: 'codex-session-busy' }
-    if (!this.binding || this.binding.id !== task.session_id) return { status: 'failed', reason: 'desktop-session-not-bound' }
+    if (this.actives.has(task.session_id) || this.preparing) return { status: 'failed', reason: 'codex-session-busy' }
+    const isDynamic = Boolean(task.target_session_id)
+    if (!isDynamic && (!this.binding || this.binding.id !== task.session_id)) return { status: 'failed', reason: 'desktop-session-not-bound' }
     if (!this.store) return { status: 'failed', reason: 'codex-ledger-unavailable' }
     const existing = this.store.get(LEDGER, task.id)
     if (existing) {
@@ -253,13 +265,14 @@ export class CodexAdapter {
     }
     active.ready.promise.catch(() => {})
     active.done.promise.catch(() => {})
-    this.active = active
+    this.actives.set(task.session_id, active)
     try {
       requireText(task.prompt, 'prompt', MAX_PROMPT)
-      const { client } = await this.load(task.session_id, this.binding.directory)
+      const requestedCwd = task.cwd ? workspace(task.cwd) : (!isDynamic ? this.binding.directory : (this.binding?.id === task.session_id ? this.binding.directory : null))
+      const { client, cwd: resolvedCwd } = await this.load(task.session_id, requestedCwd)
       active.client = client
       active.record = this.store.put(LEDGER, {
-        id: task.id, session_id: task.session_id, attempt_id: task.attempt_id, binding_version: task.binding_version, cwd: this.binding.directory,
+        id: task.id, session_id: task.session_id, attempt_id: task.attempt_id, binding_version: task.binding_version, cwd: resolvedCwd,
       })
       await client.request('turn/start', {
         threadId: task.session_id, input: [{ type: 'text', text: task.prompt, text_elements: [] }],
@@ -271,8 +284,19 @@ export class CodexAdapter {
       throw error
     } finally {
       clearTimeout(active.timer)
-      this.active = null
+      this.actives.delete(task.session_id)
+      // Release writer lock for dynamically routed non-default threads so external desktop apps stay unblocked.
+      if (isDynamic && this.binding?.id !== task.session_id && active.client && !active.client.closed && this.loadedIds.has(task.session_id)) {
+        await this.releaseThread(active.client, task.session_id)
+      }
     }
+  }
+
+  async releaseThread(client, threadId) {
+    this.loadedIds.delete(threadId)
+    if (client.closed) return
+    try { await client.request('thread/unsubscribe', { threadId }) }
+    catch {}
   }
 
   confirmTurn(active, value) {
@@ -290,18 +314,20 @@ export class CodexAdapter {
   receive(client, message, bytes) {
     const { method, params, id } = message
     const request = typeof id === 'string' || Number.isSafeInteger(id)
-    if (method === 'thread/closed' && params?.threadId === this.loadedId) this.loadedId = null
-    const active = this.active
+    if (method === 'thread/closed' && params?.threadId) this.loadedIds.delete(params.threadId)
+    if (method === 'serverRequest/resolved') {
+      const target = (params?.threadId && this.actives.get(params.threadId)) ||
+        [...this.actives.values()].find((candidate) => candidate.client === client && candidate.interactions.has(params?.requestId))
+      if (target) this.resolveInteraction(target, params.requestId)
+      return
+    }
+    const active = params?.threadId ? this.actives.get(params.threadId) : null
     if (!active?.record || active.client !== client || active.record.result || params?.threadId !== active.task.session_id) {
       if (request) this.deny(client, message)
       return
     }
     if (method === 'thread/closed') {
       active.done.reject(fail('codex-session-closed'))
-      return
-    }
-    if (method === 'serverRequest/resolved') {
-      this.resolveInteraction(active, params.requestId)
       return
     }
     const turnId = method === 'turn/completed' ? params.turn?.id : params.turnId
@@ -372,7 +398,7 @@ export class CodexAdapter {
   }
 
   async decision(task, interaction, answer) {
-    const active = this.active
+    const active = this.actives.get(task.session_id)
     if (!active || !matchesTask(active.record, task)) throw fail('codex-interaction-unavailable')
     const nativeId = interaction.native_id ?? interaction.interaction_id
     const pending = [...active.interactions.values()].find((candidate) => candidate.interaction_id === nativeId)
@@ -392,7 +418,7 @@ export class CodexAdapter {
   }
 
   async cancel(task) {
-    const active = this.active
+    const active = this.actives.get(task.session_id)
     if (!active || !matchesTask({ ...active.task, native_turn_id: active.record?.native_turn_id }, task)) throw fail('codex-turn-unavailable')
     const turnId = await active.ready.promise
     if (active.record.result) return
@@ -411,8 +437,8 @@ export class CodexAdapter {
     }
     if (!matchesTask(record, task) || !record.native_turn_id) return null
     if (record.result) return record.result
-    if (this.active) return null
-    const cwd = workspace(this.cwd ?? record.cwd)
+    if (this.actives.has(task.session_id)) return null
+    const cwd = workspace(task.target_session_id ? (record.cwd ?? task.cwd ?? this.cwd) : (this.cwd ?? record.cwd))
     if (!sameWorkspace(cwd, record.cwd)) return null
     const client = await this.connect(cwd)
     const identity = await client.request('thread/read', { threadId: task.session_id })

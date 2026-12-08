@@ -180,7 +180,7 @@ test('master and worker exchange a multi-chunk file and master can download the 
   assert.equal(complete.answer, 'copied')
   assert.equal(complete.attachments[0].sha256, createHash('sha256').update(data).digest('hex'))
   assert.deepEqual(readFileSync(complete.attachments[0].path), data)
-  assert.equal(hub.listDevices('master')[0].protocol_version, '0.4.0')
+  assert.equal(hub.listDevices('master')[0].protocol_version, '5.0.0')
   const request = `${url}/v2/task/attachment?master_id=master&task_id=${task.id}&name=copy.txt`
   const response = await fetch(request, { headers: { Authorization: 'Bearer admin' } })
   assert.equal(response.headers.get('content-type'), 'text/plain')

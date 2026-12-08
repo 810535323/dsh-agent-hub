@@ -5,12 +5,13 @@ import { randomUUID, X509Certificate } from 'node:crypto'
 import { dirname, join, resolve } from 'node:path'
 import { WebSocketServer, WebSocket } from 'ws'
 import { Store } from './store.js'
-import { frame, parseFrame, VERSION, PROTOCOL_VERSION, MAX_FRAME, MAX_WIRE_FRAME, matchesTask, taskFields, TERMINAL, resultOnly, legacyCodexDispatch } from './protocol.js'
+import { frame, parseFrame, VERSION, PROTOCOL_VERSION, SESSION_ROUTING, SESSIONS_SYNC_TYPE, MAX_SYNC_SESSIONS, MAX_FRAME, MAX_WIRE_FRAME, matchesTask, taskFields, TERMINAL, resultOnly, legacyCodexDispatch, hasProtocolCapability, normalizeSessionSummary } from './protocol.js'
 import { secret, digest, sameSecret, fail, now, requireText } from './util.js'
 import { isLoopback } from './transport.js'
 import { serveRelease } from './releases.js'
 import { ensureTaskNotice } from './reports.js'
 import { searchTasks } from './task-search.js'
+import { searchSessionCatalog } from './session-search.js'
 import { DESKTOP_PROFILE, DESKTOP_RUNTIMES, deviceRuntime, isDesktopRuntime } from './runtime-kind.js'
 import { buildInfo } from './build-info.js'
 import {
@@ -90,7 +91,7 @@ export class Hub {
     this.store = new Store(dbPath); this.adminToken = adminToken; this.host = host; this.port = port
     this.releaseDir = releaseDir
     this.attachmentDir = resolve(attachmentDir); this.attachmentSourceDir = resolve(attachmentSourceDir)
-    this.capabilities = attachmentCapabilities(allowAttachmentData)
+    this.capabilities = [...attachmentCapabilities(allowAttachmentData), SESSION_ROUTING]
     this.allowInsecure = allowInsecure; this.onMailbox = onMailbox; this.connections = new Map()
     for (const task of this.store.all('tasks').filter((t) => !TERMINAL.has(t.status))) {
       this.store.put('tasks', { ...task, status: 'uncertain', connection_lost: true, reason: 'hub-restarted-awaiting-worker' })
@@ -159,6 +160,7 @@ export class Hub {
       this.store.put('devices', { ...device, revoked_at: receipt.revoked_at })
       this.store.put('device_revocations', receipt)
       for (const e of this.store.all('endpoints').filter((e) => e.device_id === deviceId)) this.store.put('endpoints', { ...e, ready: false })
+      for (const s of this.store.byPrefix('device_sessions', deviceId + ':')) this.store.remove('device_sessions', s.id)
     })
     const connection = this.connections.get(deviceId)
     this.connections.delete(deviceId)
@@ -174,20 +176,34 @@ export class Hub {
     return { endpoint, device }
   }
   dispatch(masterId, input) { return this.#dispatch(masterId, input, false) }
-  #dispatch(masterId, { endpoint_id, prompt, attachments = [], return_attachments = false, codex }, consoleTest) {
+  #dispatch(masterId, { endpoint_id, prompt, attachments = [], return_attachments = false, target_session_id, cwd, codex }, consoleTest) {
     requireText(prompt, 'prompt', 65536)
     const { endpoint, device } = this.ownedEndpoint(masterId, endpoint_id)
     if (codex !== undefined || legacyCodexDispatch({ runtime: endpoint.runtime, prompt })) throw fail('legacy-codex-routing-unsupported')
     if (!this.isOnline(device.id) || !endpoint.ready) throw fail('offline')
     if (!Array.isArray(attachments) || typeof return_attachments !== 'boolean') throw fail('attachment-manifest')
     const connection = this.connections.get(device.id)
+    const dynamicSession = target_session_id !== undefined && target_session_id !== null && target_session_id !== ''
+      ? requireText(target_session_id, 'target-session-id', 256)
+      : null
+    const targetCwd = cwd !== undefined && cwd !== null && cwd !== ''
+      ? requireText(cwd, 'cwd', 2048)
+      : undefined
+    if (dynamicSession && (!isDesktopRuntime(endpoint.runtime) || !connection.capabilities?.includes(SESSION_ROUTING))) {
+      throw fail('session-routing-unsupported')
+    }
+    const knownSession = dynamicSession ? this.store.get('device_sessions', `${device.id}:${endpoint.runtime}:${dynamicSession}`) : null
+    const effectiveSessionId = dynamicSession || endpoint.session_id
+    const effectiveCwd = targetCwd || knownSession?.cwd || undefined
     const supported = connection.capabilities?.includes(ATTACHMENTS)
     const allowData = connection.capabilities?.includes(ATTACHMENT_DATA) && this.capabilities.includes(ATTACHMENT_DATA)
     const requested = attachments.length || return_attachments
     const task = {
       id: 'task_' + randomUUID(), attempt_id: randomUUID(), master_id: masterId, device_id: device.id,
-      endpoint_id, runtime: endpoint.runtime, session_id: endpoint.session_id, binding_version: endpoint.binding_version,
+      endpoint_id, runtime: endpoint.runtime, session_id: effectiveSessionId, binding_version: endpoint.binding_version,
       prompt, status: 'dispatched', created_at: now(), business_outcome: 'unassessed',
+      ...(dynamicSession ? { target_session_id: dynamicSession } : {}),
+      ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
       ...(consoleTest ? { console_test: true } : {}),
     }
     if (requested && !supported) task.attachment_status = 'unsupported-peer'
@@ -204,12 +220,49 @@ export class Hub {
       this.store.put('tasks', task)
       this.store.enqueue(frame('task.dispatch', {
         runtime: task.runtime, session_id: task.session_id, prompt,
+        ...(task.target_session_id ? { target_session_id: task.target_session_id } : {}),
+        ...(task.cwd ? { cwd: task.cwd } : {}),
         ...(task.input_attachments ? { attachments: task.input_attachments } : {}),
         ...(task.return_attachments ? { return_attachments: true } : {}),
       }, taskFields(task)))
     })
     this.flush(connection)
     return this.publicTask(task)
+  }
+  sessionCatalog(masterId) {
+    const devices = this.listDevices(masterId)
+    const items = []
+    for (const device of devices) {
+      const runtime = deviceRuntime(device)
+      const endpoint = device.endpoints.find((e) => e.runtime === runtime)
+      const endpointId = endpoint?.id || `${device.id}:${runtime}`
+      const seen = new Set()
+      for (const row of this.store.byPrefix('device_sessions', `${device.id}:${runtime}:`)) {
+        seen.add(row.session_id)
+        items.push({
+          device_id: device.id, device_name: device.name, endpoint_id: endpointId, runtime: row.runtime,
+          session_id: row.session_id, title: row.title, cwd: row.cwd, keywords: row.keywords || [],
+          last_summary: row.last_summary || '', last_active_at: row.last_active_at || null,
+          status: device.online ? row.status : 'idle', online: device.online,
+          is_default_binding: endpoint?.session_id === row.session_id,
+        })
+      }
+      if (endpoint?.session_id && !seen.has(endpoint.session_id)) {
+        items.push({
+          device_id: device.id, device_name: device.name, endpoint_id: endpointId, runtime,
+          session_id: endpoint.session_id, title: null, cwd: '', keywords: [],
+          last_summary: '', last_active_at: device.last_seen_at || null,
+          status: 'idle', online: device.online, is_default_binding: true,
+        })
+      }
+    }
+    return items
+  }
+  listSessions(masterId, options = {}) {
+    return searchSessionCatalog(this.sessionCatalog(masterId), { ...options, query: '' })
+  }
+  searchSessions(masterId, options = {}) {
+    return searchSessionCatalog(this.sessionCatalog(masterId), options)
   }
   runConsoleTest({ endpoint_id, binding_version }) {
     const endpointId = requireText(endpoint_id, 'endpoint-id', 256)
@@ -319,7 +372,10 @@ export class Hub {
       const desktop = isDesktopRuntime(allowedRuntime)
       if (desktop && (m.payload.worker_profile !== DESKTOP_PROFILE || m.payload.endpoints.length !== 1 || m.payload.endpoints[0]?.runtime !== allowedRuntime)) throw fail('worker-profile-mismatch')
       if (!desktop && m.payload.worker_profile !== undefined) throw fail('worker-profile-mismatch')
-      c.capabilities = peerCapabilities(m.payload, PROTOCOL_VERSION)
+      c.capabilities = [
+        ...peerCapabilities(m.payload, PROTOCOL_VERSION),
+        ...(hasProtocolCapability(m.payload, SESSION_ROUTING, PROTOCOL_VERSION) ? [SESSION_ROUTING] : []),
+      ]
       this.store.transaction(() => {
         const device = this.store.get('devices', c.device.id)
         this.store.put('devices', { ...device, capabilities: c.capabilities, protocol_version: m.payload.protocol_version === PROTOCOL_VERSION ? PROTOCOL_VERSION : null })
@@ -348,6 +404,25 @@ export class Hub {
     if (m.type === 'connection.check') {
       requireText(m.payload.nonce, 'nonce', 100)
       c.ws.send(JSON.stringify(frame('connection.checked', { nonce: m.payload.nonce, device_id: c.device.id }))); return
+    }
+    if (m.type === SESSIONS_SYNC_TYPE) {
+      const runtime = m.payload.runtime
+      if (runtime !== deviceRuntime(c.device) || !isDesktopRuntime(runtime)) throw fail('worker-profile-mismatch')
+      if (!Array.isArray(m.payload.sessions) || m.payload.sessions.length > MAX_SYNC_SESSIONS) throw fail('invalid-session-summary')
+      const normalized = m.payload.sessions.map((entry) => normalizeSessionSummary(entry, runtime))
+      const prefix = `${c.device.id}:${runtime}:`
+      this.store.transaction(() => {
+        const keep = new Set()
+        for (const entry of normalized) {
+          const id = prefix + entry.session_id
+          keep.add(id)
+          this.store.put('device_sessions', { id, device_id: c.device.id, endpoint_id: `${c.device.id}:${runtime}`, ...entry, synced_at: now() })
+        }
+        for (const old of this.store.byPrefix('device_sessions', prefix)) {
+          if (!keep.has(old.id)) this.store.remove('device_sessions', old.id)
+        }
+      })
+      return
     }
     const task = this.store.get('tasks', m.task_id)
     if (!matchesTask(task, m) || task.device_id !== c.device.id) throw fail('task-mismatch')

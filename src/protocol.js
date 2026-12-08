@@ -4,11 +4,35 @@ import { CHUNK_BYTES, CHUNK_TYPE } from './attachments.js'
 
 // Older peers require the integer frame envelope even after feature negotiation.
 export const VERSION = 2
-export const PROTOCOL_VERSION = '0.4.0'
+export const PROTOCOL_VERSION = '5.0.0'
+export const SESSION_ROUTING = 'session-routing'
+export const SESSIONS_SYNC_TYPE = 'worker.sessions.sync'
+export const MAX_SYNC_SESSIONS = 100
 export const MAX_FRAME = 256 * 1024
 export const MAX_WIRE_FRAME = Math.ceil(CHUNK_BYTES / 3) * 4 + 4096
 export const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'interrupted'])
 export const ACTIVE = new Set(['accepted', 'starting', 'running', 'waiting_approval', 'waiting_input', 'uncertain'])
+export const SESSION_STATUSES = new Set(['idle', 'running', 'uncertain'])
+
+export function hasProtocolCapability(payload, capability, protocolVersion = PROTOCOL_VERSION) {
+  return payload?.protocol_version === protocolVersion && Array.isArray(payload.capabilities) && payload.capabilities.includes(capability)
+}
+
+export function normalizeSessionSummary(entry, runtime) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw fail('invalid-session-summary')
+  const session_id = requireText(entry.session_id, 'session-id', 256)
+  const effectiveRuntime = runtime || requireText(entry.runtime, 'runtime', 32)
+  if (entry.runtime !== undefined && entry.runtime !== effectiveRuntime) throw fail('invalid-session-summary')
+  const title = typeof entry.title === 'string' && entry.title.trim() ? entry.title.trim().slice(0, 256) : null
+  const cwd = typeof entry.cwd === 'string' && entry.cwd.trim() ? entry.cwd.trim().slice(0, 2048) : ''
+  const keywords = Array.isArray(entry.keywords)
+    ? [...new Set(entry.keywords.filter((k) => typeof k === 'string' && k.trim()).map((k) => k.trim().slice(0, 64)))].slice(0, 24)
+    : []
+  const last_summary = typeof entry.last_summary === 'string' && entry.last_summary.trim() ? entry.last_summary.trim().slice(0, 240) : ''
+  const last_active_at = typeof entry.last_active_at === 'string' && entry.last_active_at.trim() ? entry.last_active_at.trim().slice(0, 64) : null
+  const status = SESSION_STATUSES.has(entry.status) ? entry.status : 'idle'
+  return { session_id, runtime: effectiveRuntime, title, cwd, keywords, last_summary, last_active_at, status }
+}
 export function frame(type, payload = {}, fields = {}) {
   return { version: VERSION, message_id: randomUUID(), type, ...fields, payload }
 }
